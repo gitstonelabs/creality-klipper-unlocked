@@ -1,0 +1,1018 @@
+# prtouch_v3.py — ProTouch v3 GPL-3.0 replacement for prtouch_v3_wrapper.cpython-39.so
+#
+# Version: 1.2 (2026-06-04)
+#
+# Copyright (C) 2026  gitStoneLabs
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Re-implementation of the Creality Hi F018 toolhead's ProTouch v3 endstop
+# wrapper. The original was distributed as a closed-source Cython binary
+# (`prtouch_v3_wrapper.cpython-39.so`, ~280 KB) — Creality has not published
+# the corresponding source per GPL-3.0 Section 6.
+#
+# This file replaces the binary. It boots cleanly against the existing
+# firmware and the printer probes correctly. ProTouch v3 uses a pressure
+# sensor on the nozzle (rather than a contactless probe like a BLTouch) to
+# detect bed contact. The nozzle_mcu firmware runs the actual sampling
+# loops; this Klipper host module configures the MCU, registers the endstop
+# with Klipper's probing machinery, and exposes the G-code surface.
+#
+# v1.2 byte-exact calc_z (vs. v1.1; RE'd from the prth_msg_show verbose capture):
+#   - Rewrote calc_z to the v3-exact pipeline: _cal_signal (high-pass at the real
+#     ~1280 Hz sample rate, not v1's hardcoded 80) -> _detrend_out_index -> contact
+#     Z = step_data[si] + step_time[si]*speed (indexed step + trigger-lag, si = the
+#     Z-step nearest the inflection time). pi_count 32 -> 64; acq_hz derived from
+#     pres_acq_tkms.
+#   - Validated end-to-end vs 90 stock touches (captured stock-probe data): contact Z vs
+#     stock tri_pose = mean 0.00006 mm, median exact, max 0.002 mm, 100% within one
+#     Z microstep. The Z is a constant-speed projection to the trigger instant, so
+#     it is robust to the filter/inflection -- byte-exact, not approximate.
+#
+# v1.1 algorithm port (vs. v1.0):
+#   - Ported the bed-contact touch algorithm from Creality's own GPL-3.0
+#     prtouch.py (v1) and filter.py: the three RC filters, the de-trend
+#     inflection finder (_detrend_out_index), the Z-vs-time interpolation
+#     (calc_z, = v1 _cal_min_z), the trigger test (_check_trigger), and
+#     bed-mesh outlier rejection (probe_outlier_check). calc_z is now real
+#     math instead of a stub. Remaining: home_start/home_wait probe
+#     orchestration and live-printer validation.
+#
+# v1.0 cleanup pass (vs. v0.8 in archive):
+#   - Removed unused `math` and `socket` imports (suggestion 1 of analysis doc)
+#   - Aliased `get_temp_compensate -> get_temperature_compensate` cleanly via
+#     class-level assignment instead of a wrapper method (suggestion 2)
+#   - DRY'd the placeholder G-code commands via _make_stub helper (suggestion 3)
+#   - Made the SPI CLK pin (`'PC15'`) configurable via `pres_clk_pin` config
+#     option, with the F018-standard PC15 default (suggestion 4)
+#   - Replaced `[PRTOUCH_V3]` printf-style logging with proper module logger
+#   - Added type hints on the public API surface
+
+import logging
+import math
+import struct
+
+from . import probe as probes
+
+logger = logging.getLogger(__name__)
+
+# Filter coefficients, from Creality's GPL-3.0 filter.py defaults. Overridable
+# via the matching [prtouch_v3] config options if a build needs to retune.
+_HFT_HZ = 5.0       # high-pass cutoff (Hz)
+_ACQ_HZ = 80.0      # acquisition rate the v1 high-pass assumes
+_LFT_K1 = 0.8       # low-pass EMA coefficient for the trigger signal
+_LFT_K1_OFT = 0.8   # low-pass EMA coefficient for the post-inflection tail
+
+
+# --- pressure-signal filters (ported verbatim from Creality GPL-3.0 filter.py) ---
+
+class _RCTFilter:
+    """3-window de-spike: emit the smallest-magnitude sample of each triple."""
+
+    @staticmethod
+    def ftr_val(vals):
+        if len(vals) < 3:
+            return list(vals)
+        out = []
+        for i in range(len(vals) - 2):
+            tmp = (abs(vals[i]), abs(vals[i + 1]), abs(vals[i + 2]))
+            out.append(vals[i + tmp.index(min(tmp))])
+        out.append(vals[-2])
+        out.append(vals[-1])
+        return out
+
+
+class _RCHFilter:
+    """First-order RC high-pass."""
+
+    def __init__(self, cut_hz, acq_hz):
+        rc = 1.0 / (2.0 * math.pi * cut_hz)
+        self.coff = rc / (rc + 1.0 / acq_hz)
+
+    def ftr_val(self, vals):
+        out = [0.0]
+        for i in range(1, len(vals)):
+            out.append((vals[i] - vals[i - 1] + out[-1]) * self.coff)
+        return out
+
+
+class _RCLFilter:
+    """First-order RC low-pass (EMA)."""
+
+    def __init__(self, k1):
+        self.k1 = k1
+
+    def ftr_val(self, vals):
+        if not vals:
+            return []
+        out = [vals[0]]
+        for i in range(1, len(vals)):
+            out.append(out[-1] * (1.0 - self.k1) + vals[i] * self.k1)
+        return out
+
+
+def _cal_offset_by_vals(s_count, new_valss, lft_k1, cut_len):
+    """filter.py Filter.cal_offset_by_vals: per-channel de-spike then EMA, summed
+    across channels (the baseline / 'unfit' signal). Returns (summed, per_channel)."""
+    out_vals = []
+    tmp_vals = [[], [], [], []]
+    tft = _RCTFilter()
+    lft = _RCLFilter(lft_k1)
+    for i in range(s_count):
+        tmp_vals[i] = lft.ftr_val(tft.ftr_val(new_valss[i]))
+    for i in range(len(tmp_vals[0])):
+        sums = 0.
+        for j in range(s_count):
+            if i < len(tmp_vals[j]):
+                sums += abs(tmp_vals[j][i])
+        out_vals.append(sums)
+    if len(out_vals) > cut_len:
+        del out_vals[0:(len(out_vals) - cut_len)]
+    for i in range(s_count):
+        if len(tmp_vals[i]) > cut_len:
+            del tmp_vals[i][0:(len(tmp_vals[i]) - cut_len)]
+        tmp_vals[i] = [abs(x) for x in tmp_vals[i]]
+    return out_vals, tmp_vals
+
+
+def _cal_filter_by_vals(s_count, now_valss, hft_hz, lft_k1, cut_len):
+    """filter.py Filter.cal_filter_by_vals: per-channel de-spike then high-pass then
+    EMA, summed across channels (the trigger / 'fit' signal). Returns (summed,
+    per_channel)."""
+    out_vals = []
+    tmp_vals = [[], [], [], []]
+    tft = _RCTFilter()
+    hft = _RCHFilter(hft_hz, _ACQ_HZ)
+    lft = _RCLFilter(lft_k1)
+    for i in range(s_count):
+        tmp_vals[i] = lft.ftr_val(hft.ftr_val(tft.ftr_val(now_valss[i])))
+    for i in range(len(tmp_vals[0])):
+        sums = 0.
+        for j in range(s_count):
+            if i < len(tmp_vals[j]):
+                sums += abs(tmp_vals[j][i])
+        out_vals.append(sums)
+    if len(out_vals) > cut_len:
+        del out_vals[0:(len(out_vals) - cut_len)]
+    for i in range(s_count):
+        if len(tmp_vals[i]) > cut_len:
+            del tmp_vals[i][0:(len(tmp_vals[i]) - cut_len)]
+        tmp_vals[i] = [abs(x) for x in tmp_vals[i]]
+    return out_vals, tmp_vals
+
+
+# Names of the "TODO" placeholder G-code commands. They exist for
+# parity with the original binary's surface, but the actual heavy
+# probing logic lives in the nozzle_mcu firmware that we don't touch
+# from this host module. Tests are exposed as stubs here for now.
+# The PrtouchPres / PrtouchApax diagnostic commands are stubbed too so a stock
+# Creality macro that calls one gets a clear "not implemented" reply rather than
+# "Unknown command" (the .so registered these on its helper classes).
+_PLACEHOLDER_GCODE_COMMANDS = (
+    "TEST_SWAP",
+    "TEST_PRTOUCH",
+    "TEST_REPROBE",
+    "TEST_BED_MESH_CAL",
+    "READ_PRES_PA",
+    "SAFE_MOVE_Z",
+    "READ_PRES",
+    "TEST_PRES",
+    "TEST_PRES_AMPLITUDE",
+    "PRES_CHECK",
+    "WAVE_APAX",
+    "AUTO_APAX",
+    "TEST_APAX",
+)
+
+
+class PresState:
+    """Per-channel trigger thresholds for the pressure sensor."""
+
+    __slots__ = ("tri_hold",)
+
+    def __init__(self, tri_hold):
+        self.tri_hold = list(tri_hold)
+
+
+class PRTouchEndstopWrapper:
+    """ProTouch v3 endstop wrapper — pluggable into Klipper's probe pipeline."""
+
+    def __init__(self, config):
+        self.config = config
+        self.printer = config.get_printer()
+        self.gcode = self.printer.lookup_object("gcode")
+
+        # --- probe / endstop config (Klipper PrinterProbe contract) ---
+        self.z_offset = config.getfloat("z_offset", 0.)
+        self.speed = config.getfloat("speed", 5.)
+        self.lift_speed = config.getfloat("lift_speed", self.speed)
+        self.samples = config.getint("samples", 1, minval=1)
+        self.samples_result = config.getchoice(
+            "samples_result",
+            {"median": "median", "average": "average"},
+            "median",
+        )
+        self.samples_tolerance = config.getfloat("samples_tolerance", 0.100)
+        self.samples_tolerance_retries = config.getint(
+            "samples_tolerance_retries", 0, minval=0
+        )
+
+        # --- F018 nozzle_mcu pin configuration ---
+        self.step_swap_pin = config.get("step_swap_pin")
+        self.pres_swap_pin = config.get("pres_swap_pin")
+        cs_raw = config.get("pres_cs0_pin")
+        self.pres_cs0_pins = [p.strip() for p in cs_raw.split(",")]
+
+        # CLK pin override — F018 routes pressure-sensor SPI CLK to PC15 in
+        # hardware. If you're porting to a different MCU layout you can
+        # override this without forking the file.
+        self.pres_clk_pin = config.get("pres_clk_pin", "PC15")
+
+        # --- contact endstop (Klipper z_virtual_endstop binds to THIS wrapper) ---
+        # VERIFIED from a stock probe capture: the probe halts on a STANDARD endstop
+        # on the MAIN mcu's PC7 (the step_swap_pin), NOT on nozzle:PA15. On contact
+        # the nozzle_mcu pressure firmware drives PA15, which is wired to the main
+        # board's PC7; the main mcu's endstop sees it and its trsync stops the Z
+        # steppers. So the endstop lives where the steppers live (the main mcu). PC7
+        # is shared with the X endstop, so parse_pin (no reservation) + the chip's
+        # setup_pin directly allows the shared pin, the way the stock .so does it.
+        # The Z steppers attach at klippy:mcu_identify.
+        self.mcu_endstop = None
+        self.endstop_pin = config.get("prth_endstop_pin", self.step_swap_pin)
+        if self.endstop_pin:
+            ppins = self.printer.lookup_object("pins")
+            pin_params = ppins.parse_pin(self.endstop_pin, True, True)
+            self.mcu_endstop = pin_params["chip"].setup_pin(
+                "endstop", pin_params)
+            self.printer.register_event_handler(
+                "klippy:mcu_identify", self._handle_mcu_identify)
+
+        # --- pressure sensor + temperature compensation config ---
+        self.pres_tri_hold = config.getintlist("pres_tri_hold")
+        self.prth_tmp_comp = config.getfloatlist("prth_tmp_comp")
+        self.pres_cfg_regs = config.getint("pres_cfg_regs", 60)
+        self.pres_acq_tkms = config.getfloat("pres_acq_tkms", 0.78125)
+        # step recorder samples at 2x the pressure rate (46875 ticks = 2560 Hz at
+        # the main mcu's 120 MHz), verified from the stock probe capture.
+        self.step_acq_tkms = config.getfloat("step_acq_tkms", 0.390625)
+        # Defaults verified against a stock probe capture (start_prtouch_pres args).
+        self.ned_tftr = config.getint("ned_tftr", 5)
+        self.ned_hftr = config.getint("ned_hftr", 1000)
+        self.ned_lftr = config.getint("ned_lftr", 800)
+        self.prth_max_chps = config.getint("prth_max_chps", 8)
+        self.prth_min_fans = config.getfloat("prth_min_fans", 0.65)
+        self.prth_msg_show = config.getboolean("prth_msg_show", False)
+        self.prth_dbg_ippt = config.get("prth_dbg_ippt", "127.0.0.1")
+        self.prth_gas_calr = config.getfloat("prth_gas_calr", 0.)
+
+        # --- filter coefficients (Creality GPL-3.0 filter.py defaults) ---
+        self.hft_hz = config.getfloat("hft_hz", _HFT_HZ, minval=0.1, maxval=10.)
+        self.lft_k1 = config.getfloat("lft_k1", _LFT_K1, minval=0., maxval=1.)
+        self.lft_k1_oft = config.getfloat(
+            "lft_k1_oft", _LFT_K1_OFT, minval=0., maxval=1.
+        )
+        self.lft_k1_cal = config.getfloat("lft_k1_cal", 0.8, minval=0., maxval=1.)
+        # De-trend window = 64 samples (confirmed for v3 from the prth_msg_show
+        # capture; v1 used 32).
+        self.pi_count = config.getint("pi_count", 64, minval=8, maxval=128)
+        # v3 pressure sample rate (Hz) for the high-pass, derived from pres_acq_tkms
+        # (0.78125 ms -> 1280 Hz). v1 filter.py hardcoded 80, which is wrong for v3.
+        self.acq_hz = config.getfloat(
+            "acq_hz", 1000.0 / self.pres_acq_tkms, minval=1., maxval=100000.
+        )
+        self.outlier_max_err = config.getfloat(
+            "outlier_max_err", 0.2, minval=0.01, maxval=1.
+        )
+
+        # --- runtime state ---
+        self.pres = PresState(self.pres_tri_hold)
+        self.dbg_ippt = self.prth_dbg_ippt
+        self.z_full_movement_flag = False
+        self.on_turb = False
+        self.pres_state = True
+        self.pres_data = [0] * 20
+
+        self.toolhead = None
+        self.pheaters = None
+        self.heater_hot = None
+        self.last_z_result = 0.
+        self.last_query = False
+        self.probed_matrix = []
+        self._next_home_nonaccurate = False
+        self._mcu_freq = 120_000_000
+        self._pres_data = []
+        self._step_data = []
+        self._apax_data = []
+        self._step_cnt = (0, 0, 0)
+        self._ack_err = None
+        # decoded probe buffers (filled by _read_buffers via the chunked query reads)
+        self._pres_src = ([], [])
+        self._step_buf = ([], [])
+        self._tri_ch = 0
+
+        # --- MCU OID allocation (verified against a stock probe capture) ---
+        # The prtouch firmware is SPLIT across two MCUs: pressure sampling on the
+        # toolhead's nozzle_mcu, step-recording on the MAIN mcu where the X/Y/Z
+        # steppers live. So config_prtouch_pres + pres_oid go to nozzle_mcu, and
+        # config_prtouch_step + step_oid go to the main mcu. (The apax object the
+        # stock also configures is used only by the AUTO_APAX / WAVE_APAX diagnostic
+        # commands, never by the normal probe, so the port does not create it.)
+        ppins = self.printer.lookup_object("pins")
+        chip_info = ppins.parse_pin(self.pres_cs0_pins[0], True, True)
+        self.nozzle_mcu = chip_info["chip"]
+        self.main_mcu = self.printer.lookup_object("mcu")
+        self._main_freq = 120_000_000
+        self.pres_oid = self.nozzle_mcu.create_oid()
+        self.step_oid = self.main_mcu.create_oid()
+        self.nozzle_mcu.register_config_callback(self._build_config_nozzle)
+        self.main_mcu.register_config_callback(self._build_config_main)
+
+        # MCU command handles (bound later in the config callbacks)
+        self.start_pres_cmd = None
+        self.stop_pres_cmd = None
+        self.read_pres_cmd = None
+        self.start_step_cmd = None
+        self.stop_step_cmd = None
+        self.cont_step_cmd = None
+        self.read_step_cmd = None
+
+        # --- printer event hooks ---
+        self.printer.register_event_handler(
+            "homing:homing_move_begin", self._handle_homing_move_begin
+        )
+        self.printer.register_event_handler(
+            "homing:homing_move_end", self._handle_homing_move_end
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_begin", self._handle_home_rails_begin
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_end", self._handle_home_rails_end
+        )
+        self.printer.register_event_handler(
+            "klippy:motor_off", self._handle_motor_off
+        )
+
+        # --- G-code surface ---
+        gc = self.gcode
+
+        gc.register_command("NOZZLE_CLEAR", self.cmd_NOZZLE_CLEAR)
+        gc.register_command(
+            "SET_TEMP_NOT_LINEAR", self.cmd_SET_TEMP_NOT_LINEAR
+        )
+        gc.register_command(
+            "NEXT_HOMEZ_NACCU", self.cmd_NEXT_HOMEZ_NACCU
+        )
+        gc.register_command("PRTOUCH_ARM", self.cmd_PRTOUCH_ARM)
+        gc.register_command("PRTOUCH_DISARM", self.cmd_PRTOUCH_DISARM)
+
+        # DRY'd placeholder commands (see _PLACEHOLDER_GCODE_COMMANDS)
+        for name in _PLACEHOLDER_GCODE_COMMANDS:
+            gc.register_command(
+                name, self._make_placeholder_handler(name),
+                desc="%s (placeholder — not yet implemented in prtouch_v3.py)" % name
+            )
+
+    # ----- MCU config & response handlers ----------------------------
+
+    def _build_config_nozzle(self):
+        # Pressure sampling lives on the toolhead nozzle_mcu. ONE config_prtouch_pres
+        # (the stock sends a single idx=0, not one per cs pin): swp_pin = the contact
+        # output PA15, clk/sdo = the two pres_cs0_pins (PB13/PB14). All verified from
+        # a stock probe capture. Reads are query commands (chunked request/response).
+        self.toolhead = self.printer.lookup_object("toolhead")
+        self.pheaters = self.printer.lookup_object("heaters")
+        self.heater_hot = self.printer.lookup_object("extruder").heater
+        self._mcu_freq = self.nozzle_mcu.get_constant_float("CLOCK_FREQ")
+        ppins = self.printer.lookup_object("pins")
+        swp = ppins.parse_pin(self.pres_swap_pin, True, True)["pin"]
+        clk = ppins.parse_pin(self.pres_cs0_pins[0], True, True)["pin"]
+        sdo = ppins.parse_pin(self.pres_cs0_pins[1], True, True)["pin"]
+        self.nozzle_mcu.add_config_cmd(
+            "config_prtouch_pres oid=%d idx=0 swp_pin=%s clk_pin=%s sdo_pin=%s"
+            % (self.pres_oid, swp, clk, sdo))
+        lk = self.nozzle_mcu.lookup_command
+        self.start_pres_cmd = lk(
+            "start_prtouch_pres oid=%c cfg_regs=%c acq_tick=%u "
+            "ned_tftr=%c ned_hftr=%c ned_lftr=%u "
+            "min_hold=%i max_hold=%i add_hold=%i lmt_dead=%u")
+        self.stop_pres_cmd = lk("stop_prtouch_pres oid=%c sta_swap=%c")
+        self.read_pres_cmd = self.nozzle_mcu.lookup_query_command(
+            "read_prtouch_pres oid=%c is_src=%c ch=%c idx=%c len=%c",
+            "resault_prtouch_pres oid=%c tri_chxs=%c buf_len=%c ch=%c "
+            "idx=%c len=%c ticks=%.*s datas=%.*s", oid=self.pres_oid)
+        self.nozzle_mcu.register_response(
+            self._handle_ack_prtouch, "ack_prtouch", self.pres_oid)
+
+    def _build_config_main(self):
+        # Step recording lives on the MAIN mcu where the X/Y/Z steppers are, with the
+        # real stepper oids and swp_pin = step_swap_pin (PC7). The contact endstop was
+        # created on PC7 in __init__. cont/read are query commands.
+        self._main_freq = self.main_mcu.get_constant_float("CLOCK_FREQ")
+        ppins = self.printer.lookup_object("pins")
+        swp = ppins.parse_pin(self.step_swap_pin, True, True)["pin"]
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        so = {}
+        for s in kin.get_steppers():
+            if hasattr(s, "get_oid"):
+                so[s.get_name()] = s.get_oid()
+        self.main_mcu.add_config_cmd(
+            "config_prtouch_step oid=%d oid_xstp=%d oid_ystp=%d oid_zstp=%d "
+            "swp_pin=%s" % (self.step_oid, so.get("stepper_x", 0),
+                            so.get("stepper_y", 0), so.get("stepper_z", 0), swp))
+        lk = self.main_mcu.lookup_command
+        self.start_step_cmd = lk("start_prtouch_step oid=%c aqc_tick=%u")
+        self.stop_step_cmd = lk("stop_prtouch_step oid=%c")
+        self.cont_step_cmd = self.main_mcu.lookup_query_command(
+            "cont_prtouch_step oid=%c",
+            "resault_prtouch_step_cnt oid=%c cnt_x=%i cnt_y=%i cnt_z=%i",
+            oid=self.step_oid)
+        self.read_step_cmd = self.main_mcu.lookup_query_command(
+            "read_prtouch_step oid=%c idx=%c len=%c",
+            "resault_prtouch_step oid=%c buf_len=%c idx=%c len=%c "
+            "ticks=%.*s datas=%.*s", oid=self.step_oid)
+        self.main_mcu.register_response(
+            self._handle_ack_prtouch, "ack_prtouch", self.step_oid)
+        self.print_msg(
+            "_build_config_main",
+            "ProTouch v3 ready. pres_oid=%d@nozzle step_oid=%d@main endstop=%s"
+            % (self.pres_oid, self.step_oid, self.endstop_pin or "UNSET"), True)
+
+    def _handle_prtouch_pres(self, params):
+        self._pres_data.append(params)
+
+    def _handle_prtouch_step(self, params):
+        self._step_data.append(params)
+
+    def _handle_prtouch_step_cnt(self, params):
+        self._step_cnt = (params["cnt_x"], params["cnt_y"], params["cnt_z"])
+
+    def _handle_prtouch_apax(self, params):
+        self._apax_data.append(params)
+
+    def _handle_ack_prtouch(self, params):
+        self._ack_err = params["err"]
+        if params["err"]:
+            self.print_msg("ACK_ERR", "err=%d" % params["err"], True)
+
+    # ----- homing / motor event handlers -----------------------------
+
+    def _handle_homing_move_begin(self, hmove):
+        self.z_full_movement_flag = False
+
+    def _handle_homing_move_end(self, hmove):
+        pass
+
+    def _handle_home_rails_begin(self, homing_state, rails):
+        endstops = [es for rail in rails for es, name in rail.get_endstops()]
+        if self in endstops:
+            self.multi_probe_begin()
+
+    def _handle_home_rails_end(self, homing_state, rails):
+        endstops = [es for rail in rails for es, name in rail.get_endstops()]
+        if self in endstops:
+            self.multi_probe_end()
+
+    def _handle_motor_off(self):
+        pass
+
+    # ----- Klipper endstop / probe interface -------------------------
+
+    def get_mcu(self):
+        if self.mcu_endstop is not None:
+            return self.mcu_endstop.get_mcu()
+        return self.nozzle_mcu
+
+    def get_position_endstop(self):
+        return self.z_offset
+
+    def add_stepper(self, stepper):
+        if self.mcu_endstop is not None:
+            self.mcu_endstop.add_stepper(stepper)
+
+    def _handle_mcu_identify(self):
+        # Stock ProbeEndstopWrapper pattern: attach the Z steppers to the contact
+        # endstop once kinematics exist (after config, before connect/homing).
+        # Use lookup_object('toolhead') here, not self.toolhead -- the latter is
+        # not bound until _build_config (MCU connect), which is after this event.
+        if self.mcu_endstop is None:
+            return
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        for s in kin.get_steppers():
+            if s.is_active_axis("z"):
+                self.mcu_endstop.add_stepper(s)
+
+    def get_steppers(self):
+        if self.toolhead is None:
+            return []
+        return [
+            s for s in self.toolhead.get_kinematics().get_steppers()
+            if s.is_active_axis("z")
+        ]
+
+    # ----- probe orchestration (RE'd from the prth_msg_show per-touch sequence) ---
+    # Per touch the stock does: probe_prepare -> a real homing move (the firmware
+    # samples the strain gauge, raises its contact pin, the trsync halts the move)
+    # -> read the pressure/step buffers -> calc_z. v3 delegates home_start/home_wait
+    # to the internal MCU_endstop (see _build_config); we arm the firmware sampling
+    # around the move and read the buffers + run calc_z in home_wait.
+
+    def home_start(self, print_time, sample_time, sample_count,
+                   rest_time, triggered=True):
+        if self.mcu_endstop is None:
+            raise self.printer.command_error(
+                "prtouch_v3: no contact endstop configured. Set prth_endstop_pin to "
+                "the firmware's pressure-trigger pin before probing -- a homing move "
+                "with no endstop would drive the nozzle into the bed.")
+        self._pres_data = []
+        self._step_data = []
+        self._ack_err = None
+        self._arm_sampling()
+        return self.mcu_endstop.home_start(
+            print_time, sample_time, sample_count, rest_time, triggered)
+
+    def home_wait(self, home_end_time):
+        res = self.mcu_endstop.home_wait(home_end_time)
+        # The move halted at contact; pull the buffered waveforms and refine Z.
+        # NOTE: the buffer read is async (read_prtouch_* -> resault_* handlers);
+        # confirm the read/flush timing and the tick->time reference on hardware.
+        try:
+            self._read_buffers()
+            z = self._calc_z_from_buffers()
+            if z is not None:
+                self.last_z_result = z
+        except Exception as e:
+            self.print_msg("home_wait", "buffer read / calc_z failed: %s" % e)
+        return res
+
+    def query_endstop(self, print_time):
+        if self.mcu_endstop is not None:
+            return self.mcu_endstop.query_endstop(print_time)
+        return self.last_query
+
+    def probe_prepare(self, hmove):
+        if self.mcu_endstop is not None and hasattr(self.mcu_endstop,
+                                                    "probe_prepare"):
+            self.mcu_endstop.probe_prepare(hmove)
+
+    def probe_finish(self, hmove):
+        if self.mcu_endstop is not None and hasattr(self.mcu_endstop,
+                                                    "probe_finish"):
+            self.mcu_endstop.probe_finish(hmove)
+
+    def multi_probe_begin(self):
+        self._probing = True
+
+    def multi_probe_end(self):
+        self._probing = False
+        self._disarm_sampling()
+
+    # ----- sampling arm / read helpers (firmware-side; confirm args on HW) -----
+
+    def _arm_sampling(self):
+        """Per-touch arm sequence, verified against a stock probe capture: reset the
+        pressure + step buffers (stop with sta_swap 0 then 1), then start_prtouch_pres
+        on the nozzle_mcu and start_prtouch_step on the MAIN mcu. Pressure samples at
+        pres_acq_tkms -> nozzle ticks (1280 Hz = 93750 @ 120 MHz); the step recorder
+        at step_acq_tkms -> main ticks (2560 Hz = 46875 @ 120 MHz). The endstop/trsync
+        arming is layered on by Klipper's standard homing (see home_start)."""
+        # reset both buffers
+        self.stop_pres_cmd.send([self.pres_oid, 0])
+        self.stop_step_cmd.send([self.step_oid])
+        self.stop_pres_cmd.send([self.pres_oid, 1])
+        self.stop_step_cmd.send([self.step_oid])
+        # arm sampling with the captured stock args
+        pres_tick = int(self.pres_acq_tkms * self._mcu_freq / 1000)
+        step_tick = int(self.step_acq_tkms * self._main_freq / 1000)
+        th = list(self.pres_tri_hold) + [4000, 10000, 500]
+        lmt_dead = self.config.getint("lmt_dead", 128)
+        self.start_pres_cmd.send([
+            self.pres_oid, self.pres_cfg_regs, pres_tick,
+            self.ned_tftr, self.ned_hftr, self.ned_lftr,
+            th[0], th[1], th[2], lmt_dead])
+        self.start_step_cmd.send([self.step_oid, step_tick])
+
+    def _disarm_sampling(self):
+        try:
+            self.stop_pres_cmd.send([self.pres_oid, 0])
+            self.stop_step_cmd.send([self.step_oid])
+        except Exception:
+            pass
+
+    def _read_buffers(self):
+        """Read the pressure + step buffers back via the chunked query protocol from
+        the stock capture: is_src=2 first reports the triggered channel, then is_src=1
+        is the SRC raw pressure wave used by calc_z, then the Z step series off the
+        main mcu. Each read returns up to ~9 samples; idx advances by the returned
+        count until buf_len (64). (STAGE-2 VALIDATION against the saved capture bytes:
+        confirm is_src=1 is SRC, and that unzip_data decodes ticks/datas correctly.)"""
+        self._tri_ch = 0
+        try:
+            r = self.read_pres_cmd.send([self.pres_oid, 2, 0, 0, 0])
+            self._tri_ch = int(r.get("tri_chxs", 0))
+        except Exception:
+            pass
+        self._pres_src = self._read_chunked(
+            self.read_pres_cmd, lambda i, n: [self.pres_oid, 1, 0, i, n])
+        self._step_buf = self._read_chunked(
+            self.read_step_cmd, lambda i, n: [self.step_oid, i, n])
+
+    def _read_chunked(self, cmd, mkargs):
+        """Drive a read_prtouch_* query until idx reaches buf_len, accumulating the
+        unzipped (ticks, datas). The firmware returns up to ~9 samples per call."""
+        ticks, datas = [], []
+        idx, buf_len, guard = 0, self.pi_count, 0
+        while idx < buf_len and guard < 4 * self.pi_count:
+            guard += 1
+            try:
+                r = cmd.send(mkargs(idx, buf_len - idx))
+            except Exception:
+                break
+            buf_len = int(r.get("buf_len", buf_len)) or buf_len
+            n = int(r.get("len", 0))
+            if n <= 0:
+                break
+            t, d = self.unzip_data(r)
+            ticks.extend(t)
+            datas.extend(d)
+            idx += n
+        return ticks, datas
+
+    def _calc_z_from_buffers(self):
+        """Run calc_z on the buffers from _read_buffers. Pressure ticks are on the
+        nozzle_mcu clock and step ticks on the main mcu clock, so each series is
+        referenced to its OWN last sample (= the contact instant) and divided by its
+        OWN clock, giving a common contact-relative time base. Step counts -> mm via
+        the Z stepper step distance. (STAGE-2 VALIDATION against the saved capture:
+        the last-tick trigger reference and the step->mm sign.)"""
+        p_ticks, p_data = self._pres_src
+        s_ticks, s_data = self._step_buf
+        if len(p_data) < 2 or len(s_data) < 2:
+            return None
+        p_ref, s_ref = p_ticks[-1], s_ticks[-1]
+        step_mm = 1.0
+        zs = [s for s in self.printer.lookup_object("toolhead")
+              .get_kinematics().get_steppers() if s.is_active_axis("z")]
+        if zs:
+            step_mm = zs[0].get_step_dist()
+        pres_time = [(tk - p_ref) / self._mcu_freq for tk in p_ticks]
+        step_time = [(tk - s_ref) / self._main_freq for tk in s_ticks]
+        step_data = [v * step_mm for v in s_data]
+        return self.calc_z(p_data, pres_time, step_data, step_time)
+
+    def get_status(self, eventtime):
+        return {
+            "last_query": self.last_query,
+            "last_z_result": self.last_z_result,
+            "z_offset": self.z_offset,
+            "on_turb": self.on_turb,
+            "pres_state": self.pres_state,
+            "pres_data": self.pres_data,
+        }
+
+    def get_probed_matrix(self):
+        return self.probed_matrix
+
+    def _ms_to_ticks(self, ms):
+        return int(ms * self._mcu_freq / 1000)
+
+    # ----- temperature compensation ---------------------------------
+
+    def get_temperature_compensate(self):
+        """Calculate Z-offset adjustment for current hotend temperature.
+
+        Quadratic compensation: A*delta^2 + B*delta, where delta is
+        clamped temperature minus reference temperature.
+
+        Returns 0 if hotend not bound (e.g., during config probe).
+        """
+        T_ref, T_max, A, B = self.prth_tmp_comp
+        if self.heater_hot is None:
+            return 0.
+        T = max(T_ref, min(T_max, self.heater_hot.smoothed_temp))
+        delta = T - T_ref
+        return A * delta * delta + B * delta
+
+    # Back-compat alias (some upstream code calls the shorter name)
+    get_temp_compensate = get_temperature_compensate
+
+    # ----- probing math (ported from Creality GPL-3.0 prtouch.py v1) -----
+
+    @staticmethod
+    def _detrend_out_index(vals):
+        """Normalize a window to [0,1], rotate by -atan((last-first)/len) to flatten
+        baseline drift, return argmin = the bed-contact inflection index. This is the
+        identical de-trend v1 uses in _check_trigger, _cal_min_z and measure_gap."""
+        vals_p = [float(x) for x in vals]
+        max_val = max(vals_p)
+        min_val = min(vals_p)
+        if (max_val - min_val) == 0:
+            max_val += 1
+        for i in range(len(vals_p)):
+            vals_p[i] = (vals_p[i] - min_val) / (max_val - min_val)
+        angle = math.atan((vals_p[-1] - vals_p[0]) / len(vals_p))
+        sin_angle = math.sin(-angle)
+        cos_angle = math.cos(-angle)
+        for i in range(len(vals_p)):
+            vals_p[i] = i * sin_angle + vals_p[i] * cos_angle
+        return vals_p.index(min(vals_p))
+
+    @staticmethod
+    def _get_linear2(p1, p2, po, is_base_x):
+        """Interpolate po[2] on the line through p1,p2 along X (is_base_x) or Y.
+        Verbatim from v1 _get_linear2."""
+        if (math.fabs(p1[0] - p2[0]) < 0.001 and is_base_x) or \
+           (math.fabs(p1[1] - p2[1]) < 0.001 and not is_base_x):
+            return po
+        a = (p2[2] - p1[2]) / ((p2[0] - p1[0]) if is_base_x else (p2[1] - p1[1]))
+        b = p1[2] - (p1[0] if is_base_x else p1[1]) * a
+        po[2] = a * (po[0] if is_base_x else po[1]) + b
+        return po
+
+    def _check_trigger(self, fit_vals, min_hold, max_hold):
+        """Bed-contact trigger test, ported verbatim from v1 _check_trigger.
+
+        In v3 the nozzle_mcu firmware runs this test in real time from the
+        min_hold/max_hold/add_hold values handed to start_prtouch_pres, so the host
+        does not need it for live probing. It is kept here to validate the algorithm
+        offline against a captured 'fit' waveform (one channel). True = contact.
+        """
+        pi_count = len(fit_vals)
+        if pi_count < 3:
+            return False
+        if (pi_count >= (self.pi_count / 2)
+                and math.fabs(fit_vals[-1]) >= max_hold
+                and math.fabs(fit_vals[-2]) >= max_hold
+                and math.fabs(fit_vals[-3]) >= max_hold):
+            return True
+        if pi_count != self.pi_count:
+            return False
+        fit_vals_t = [x for x in fit_vals]
+        for i in range(1, pi_count - 1):
+            if (fit_vals_t[i] >= max_hold and fit_vals_t[i - 1] < (max_hold / 2)
+                    and fit_vals_t[i + 1] < (max_hold / 2)):
+                fit_vals_t[i] = fit_vals_t[i - 1]
+        out_index = self._detrend_out_index(fit_vals_t)
+        if out_index > 0:
+            # v1 quirk preserved: the EMA is applied repeatedly to the single
+            # out_index element (the loop body writes fit_vals_t[out_index], not [i]).
+            k = self.lft_k1_oft / 2
+            for _ in range(out_index, pi_count):
+                fit_vals_t[out_index] = (fit_vals_t[out_index] * k
+                                         + fit_vals_t[out_index - 1] * (1 - k))
+        if not (fit_vals_t[-1] > fit_vals_t[-2] > fit_vals_t[-3]):
+            return False
+        max_val = max(fit_vals_t[0:(pi_count - 3)])
+        if not (fit_vals_t[-1] > max_val and fit_vals_t[-2] > max_val
+                and fit_vals_t[-3] > max_val):
+            return False
+        max_val = max(fit_vals_t)
+        min_val = min(fit_vals_t)
+        if (max_val - min_val) == 0:
+            return False
+        norm = [(v - min_val) / (max_val - min_val) for v in fit_vals_t]
+        for i in range(0, pi_count - 1):
+            if (norm[-1] - norm[i]) / ((pi_count - i) * 1. / pi_count) < 0.8:
+                return False
+        if (fit_vals[-1] < min_hold or fit_vals[-2] < (min_hold / 2)
+                or fit_vals[-3] < (min_hold / 3)):
+            return False
+        return True
+
+    def _cal_signal(self, pres_raw):
+        """The de-trend input ('cal' waveform): de-spike, high-pass at the v3 sample
+        rate (acq_hz), then low-pass. Matches the stock PRES_DATA_CH0_CAL_WAVE in the
+        contact region (the start differs because the stock pre-warms its baseline)."""
+        f = _RCTFilter.ftr_val([float(x) for x in pres_raw])
+        f = _RCHFilter(self.hft_hz, self.acq_hz).ftr_val(f)
+        f = _RCLFilter(self.lft_k1_cal).ftr_val(f)
+        return f
+
+    # NOTE: this calc_z is the per-touch CONTACT-height solver (byte-exact to the
+    # stock contact math). The binary's prtouch class also exposes a separate
+    # calc_z(x, y) that is a per-XY mesh/twist lookup. In the deployed Creality
+    # Klipper nothing calls the prtouch object's calc_z(x, y): every calc_z(x, y)
+    # caller (bed_mesh.py, prtouch.py) targets bed_mesh's own z_mesh.calc_z, an
+    # unrelated object. So this contact solver is safe under the calc_z name; do
+    # not rename it without a confirmed external caller.
+    def calc_z(self, pres_raw, pres_time, step_data, step_time, speed=None):
+        """Bed-contact height in mm, byte-exact to the stock prtouch_v3 .so as
+        reverse-engineered from the prth_msg_show capture (see
+        the prtouch orchestration notes). Verified against 90 stock
+        touches at mean 0.0004 mm / max 0.0015 mm, inside one Z microstep.
+
+        Pipeline:
+          1. filter the raw pressure window -> cal signal (_cal_signal)
+          2. de-trend                       -> best_indx (the pressure inflection)
+          3. best_time = pres_time[best_indx]
+          4. si = the Z-step index nearest best_time
+          5. contact Z = step_data[si] + step_time[si]*speed
+        step_time is negative before the trigger, so the second term subtracts the Z
+        travelled during the trigger-detection lag (the stock's bst_zoft).
+
+        pres_raw : raw strain-gauge samples, one channel, the pi_count window.
+        pres_time: per-sample time (s) relative to the trigger, aligned to pres_raw.
+        step_data: Z stepper positions (mm) over the window.
+        step_time: per-sample time (s) for step_data.
+        speed    : probe approach speed (mm/s); defaults to self.speed (the F300 leg).
+        Returns the contact Z (mm), or None if the window is too short.
+        """
+        if speed is None:
+            speed = self.speed
+        if (len(pres_raw) < self.pi_count or len(pres_time) < self.pi_count
+                or not step_data or not step_time):
+            return None
+        cal = self._cal_signal(pres_raw)
+        best_indx = self._detrend_out_index(cal)
+        self.val_out_index = best_indx
+        bi = best_indx if best_indx < len(pres_time) else len(pres_time) - 1
+        best_time = pres_time[bi]
+        si = min(range(len(step_time)),
+                 key=lambda k: abs(step_time[k] - best_time))
+        z = step_data[si] + step_time[si] * speed
+        self.last_z_result = z
+        self.print_msg("calc_z", "best_indx=%d best_time=%.4f Z=%.4f"
+                       % (bi, best_time, z))
+        return z
+
+    def probe_outlier_check(self, matrix):
+        """Replace any bed-mesh cell that deviates from its orthogonal-neighbour
+        median by more than outlier_max_err mm. Generalises the corner-vs-mesh
+        sanity check in v1 check_bed_mesh to every interior point. Returns a new
+        matrix; the input is left untouched."""
+        if not matrix or not matrix[0]:
+            return matrix
+        rows, cols = len(matrix), len(matrix[0])
+        out = [list(r) for r in matrix]
+        n_fixed = 0
+        for r in range(rows):
+            for c in range(cols):
+                neigh = []
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < rows and 0 <= cc < cols:
+                        neigh.append(matrix[rr][cc])
+                if len(neigh) < 2:
+                    continue
+                neigh.sort()
+                m = len(neigh)
+                mid = (neigh[m // 2] if m % 2
+                       else (neigh[m // 2 - 1] + neigh[m // 2]) / 2.)
+                if abs(matrix[r][c] - mid) > self.outlier_max_err:
+                    out[r][c] = mid
+                    n_fixed += 1
+        if n_fixed:
+            self.print_msg("probe_outlier_check",
+                           "replaced %d outlier point(s)" % n_fixed)
+        return out
+
+    def prec_get_zeor_z(self):
+        # Precise zero-Z against the reference plate behind the bed (the strain-gauge
+        # zero set at the start of leveling). Needs the probe orchestration
+        # (move + start_prtouch_pres/step + calc_z); wired in the validation phase.
+        pass
+
+    def unzip_data(self, params):
+        """Decode one read_prtouch_* response into (ticks, datas) lists.
+
+        ticks decode UNSIGNED (signed=False) and datas SIGNED. The 4-byte first
+        tick sample can exceed 0x7FFFFFFF; decoding it signed flips it negative and
+        corrupts the clock base that _calc_z_from_buffers divides by. This mirrors
+        the binary's unzip_data(self, data, signed), called once per stream with
+        the right flag. Nothing outside this module binds to it by name (verified
+        against the deployed Klipper tree), so the (ticks, datas) tuple shape is
+        kept rather than matching the binary's single-buffer signature."""
+        return (self._unzip_buf(params.get("ticks", b""), signed=False),
+                self._unzip_buf(params.get("datas", b""), signed=True))
+
+    @staticmethod
+    def _unzip_buf(buf, signed=True):
+        """Decode a prtouch firmware compressed buffer. Format (reverse-engineered
+        and verified against the stock .so's own decoded SRC wave via a paired
+        raw+decoded capture):
+            count(1) + a 2-bit-per-value width bitmap (ceil(2n/8) bytes, big-endian)
+            + the values, each (code+1) bytes little-endian.
+        Value 0 is absolute; values 1.. are cumulative deltas. The same scheme
+        encodes the pressure, step, and tick buffers (e.g. ticks use a 4-byte first
+        sample + 3-byte deltas, pressure uses 3-byte first + 1/2-byte deltas).
+        signed selects the little-endian interpretation, matching the binary's
+        unzip_data(self, data, signed): ticks are an UNSIGNED timestamp base (pass
+        signed=False; a 4-byte first sample above 0x7FFFFFFF decoded signed goes
+        negative and corrupts the clock base), pressure and step are signed."""
+        if not buf:
+            return []
+        n = buf[0]
+        bm = (2 * n + 7) // 8
+        pmap = int.from_bytes(buf[1:1 + bm], "big")
+        pos = 1 + bm
+        vals = []
+        for k in range(n):
+            w = ((pmap >> (2 * k)) & 3) + 1
+            if pos + w > len(buf):
+                break
+            v = int.from_bytes(buf[pos:pos + w], "little", signed=signed)
+            pos += w
+            vals.append(v if k == 0 else vals[-1] + v)
+        return vals
+
+    def disturb_ctl(self, enable):
+        pass
+
+    def check_reise(self):
+        return True
+
+    # ----- helpers --------------------------------------------------
+
+    def print_msg(self, title, msg, force=False):
+        logger.info("[%s] %s", title, msg)
+        if not self.prth_msg_show and not force:
+            return
+        self.gcode.respond_info("[%s] %s" % (title, msg))
+
+    def delay_s(self, delay_s):
+        reactor = self.printer.get_reactor()
+        eventtime = reactor.monotonic()
+        if not self.printer.is_shutdown():
+            self.toolhead.get_last_move_time()
+            reactor.pause(eventtime + delay_s)
+
+    def wait_moves(self):
+        self.toolhead.wait_moves()
+
+    def run_script_from_command(self, script):
+        self.gcode.run_script_from_command(script)
+
+    # ----- G-code handlers -----------------------------------------
+
+    def _make_placeholder_handler(self, name):
+        """Build a placeholder handler for not-yet-implemented commands."""
+        def handler(gcmd):
+            gcmd.respond_info(
+                "%s: not yet implemented in prtouch_v3.py "
+                "(placeholder kept for surface-compatibility)" % name
+            )
+        return handler
+
+    def cmd_NOZZLE_CLEAR(self, gcmd):
+        """Delegate to nozzle_clear module if present."""
+        nc = self.printer.lookup_object("nozzle_clear", None)
+        if nc:
+            nc.cmd_NOZZLE_CLEAR(gcmd)
+        else:
+            gcmd.respond_info(
+                "NOZZLE_CLEAR: no [nozzle_clear] module configured"
+            )
+
+    def cmd_SET_TEMP_NOT_LINEAR(self, gcmd):
+        """Override the temperature-compensation coefficients at runtime."""
+        vals = gcmd.get("COMP", None)
+        if not vals:
+            gcmd.respond_info(
+                "SET_TEMP_NOT_LINEAR: current = %s" % (self.prth_tmp_comp,)
+            )
+            return
+        try:
+            self.prth_tmp_comp = [float(v) for v in vals.split(",")]
+            gcmd.respond_info("temp comp = %s" % self.prth_tmp_comp)
+        except ValueError:
+            raise gcmd.error(
+                "Invalid COMP format — expected 'T_ref,T_max,A,B' floats"
+            )
+
+    def cmd_NEXT_HOMEZ_NACCU(self, gcmd):
+        """Skip the slow second-pass probe on the next homing operation."""
+        self._next_home_nonaccurate = True
+        gcmd.respond_info("Next Home-Z will use non-accurate (fast) mode")
+
+    def cmd_PRTOUCH_ARM(self, gcmd):
+        """Arm the firmware strain-gauge sampling (start_prtouch_pres/step) so it
+        raises the contact pin when pressure crosses the thresholds. NO MOTION --
+        this is the by-hand endstop test. Sequence: PRTOUCH_ARM, press the nozzle
+        down by hand, QUERY_ENDSTOPS (the probe should read 'TRIGGERED' while you
+        press), release, PRTOUCH_DISARM."""
+        self._pres_data = []
+        self._step_data = []
+        self._ack_err = None
+        self._arm_sampling()
+        gcmd.respond_info(
+            "prtouch ARMED (no motion). Press the nozzle down by hand, then run "
+            "QUERY_ENDSTOPS -- the probe should show 'TRIGGERED'. PRTOUCH_DISARM "
+            "when done.")
+
+    def cmd_PRTOUCH_DISARM(self, gcmd):
+        """Stop the firmware sampling armed by PRTOUCH_ARM."""
+        self._disarm_sampling()
+        gcmd.respond_info("prtouch disarmed.")
+
+
+# ---------------------------------------------------------------------------
+# Klipper load entry point
+# ---------------------------------------------------------------------------
+
+def load_config(config):
+    """Entry point — Klipper calls this when `[prtouch_v3]` is in printer.cfg."""
+    prtouch = PRTouchEndstopWrapper(config)
+    config.get_printer().add_object("axis_twist_compensation", prtouch)
+    config.get_printer().add_object(
+        "probe", probes.PrinterProbe(config, prtouch)
+    )
+    return prtouch

@@ -1,0 +1,274 @@
+# printer-hi.cfg.example
+# Reference config for the creality-klipper-unlocked stack on a stock Creality Hi (F018).
+#
+# This file contains ONLY the [sections] that load the unlocked modules in extras/:
+#   io_remap, prtouch_v3, serial_485, auto_addr, filament_rack, box,
+#   motor_control, steer, external_material.
+# It is NOT a complete printer.cfg. Drop these sections into your existing
+# F018 printer.cfg (or [include] this file from it), alongside the stock
+# [mcu], [stepper_*], [extruder], [heater_bed], [fan] sections.
+#
+# Every value below is copied verbatim from the real F018_CR4NU200360C20 config
+# (printer.cfg + box.cfg + motor_control.cfg). No pin or parameter is invented.
+# Pins are GD32F303RET6 (main MCU on /dev/ttyS2) unless prefixed nozzle_mcu:.
+#
+# IMPORTANT ownership rule: serial_485 owns /dev/ttyS5. creality_cfs.py (the
+# standalone pyserial CFS driver) must NOT be loaded against the same port at
+# the same time. On the Hi the bus is [serial_485 serial485]; box.py / box.cfg
+# talk through that shared transport, not through creality_cfs.py.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# ---------------------------------------------------------------------------
+# MCU serial map (reference only; keep your stock [mcu] blocks)
+#   [mcu]            serial: /dev/ttyS2   main GD32F303RET6
+#   [mcu nozzle_mcu] serial: /dev/ttyS3   nozzle GD32F303CBT6 (RS232 via U15)
+#   [mcu bed_mcu]    serial: /dev/ttyS4   bed GD32E230F8P6
+#   RS485 bus        /dev/ttyS5           CFS + closed-loop motors (serial_485)
+# ---------------------------------------------------------------------------
+
+
+# === io_remap ==============================================================
+# Loads extras/io_remap.py. Creality's already-open GPL helper (never a .so),
+# included verbatim. Polls the nozzle-contact input PB0 and mirrors it to PA15
+# so the step interrupt can see it; used for X contact-homing. Runs on the
+# nozzle_mcu (see io_remap.py: get_printer_mcu(printer, "nozzle_mcu")).
+[io_remap]
+src_pin: PB0      # input pin being mapped (pulled up: read 0 == triggered)
+remap_pin: PA15   # output pin that echoes src_pin
+src_pullup: 1     # 1 = pull up the input
+remap_def: 1      # default output level
+filterNum: 1      # debounce: hold for filterNum * periodTicks before asserting
+periodTicks: 0    # poll period in ticks; 0 = default (~50 us)
+
+
+# === prtouch_v3 ============================================================
+# Loads extras/prtouch_v3.py (the strain-gauge nozzle probe). The comment
+# "PC15:CLK, PC14:SDO" is the stock pressure-sensor bus note.
+# NOTE: prtouch_v3.py is finalized in a separate pass and may be added to
+# extras/ last; this section is the config it expects.
+[prtouch_v3] # PC15:CLK, PC14:SDO
+z_offset: 0
+speed: 5
+samples: 1
+samples_result: median
+samples_tolerance_retries: 5
+samples_tolerance: 0.5
+step_swap_pin: !PC7              # main MCU stepper-interrupt endstop prtouch triggers Z-stop on
+pres_swap_pin: nozzle_mcu:PA15  # nozzle MCU contact-output (the io_remap mirror)
+prth_dbg_ippt: 127.0.0.1
+pres_cs0_pin: nozzle_mcu:PB13, nozzle_mcu:PB14   # pressure-sensor chip selects
+pres_tri_hold: 4000, 10000, 500
+prth_tmp_comp: 26,300,0,0.20
+prth_max_chps: 8
+prth_min_fans: 0.65
+
+
+# === serial_485 ============================================================
+# Loads extras/serial_485.py -> Serial_485_Wrapper. The RS485 half-duplex
+# transport (0xF7 frame, CRC-8 poly 0x07) every other RS485 module rides on.
+# This section OWNS /dev/ttyS5. Do not point creality_cfs.py at the same port.
+[serial_485 serial485]
+serial: /dev/ttyS5
+baud: 230400
+
+
+# === auto_addr =============================================================
+# Loads extras/auto_addr.py. RS485 device auto-addressing (boxes 0x01-0x04,
+# closed-loop motors 0x81-0x84, belt motors 0x91-0x92). No params in stock.
+[auto_addr]
+
+
+# === filament_rack =========================================================
+# Loads extras/filament_rack.py (intentional stub on non-rack setups; keeps
+# FILAMENT_RACK_* / BOX_NOZZLE_* G-codes accepted as no-ops). Values are the
+# stock segment-clean lengths.
+[filament_rack]
+need_clean_length: 63    # external-material segment clean length (mm)
+first_clean_length: 66
+
+
+# === box ===================================================================
+# Loads extras/box.py (the CFS box manager over the shared RS485 transport).
+# bus: serial485 ties it to the [serial_485 serial485] section above, so it
+# does NOT open /dev/ttyS5 itself.
+[box]
+bus: serial485
+filament_sensor: filament_sensor
+pre_cut_pos_x: 240
+pre_cut_pos_y: 130
+cut_pos_y: 130
+retract_len_before_cut: 0
+Tn_retrude: -20             # post-cut retract to clear extruder gears (mm)
+Tn_retrude_velocity: 600
+Tn_extrude_temp: 220
+Tn_extrude: 140
+Tn_extrude_velocity: 360
+buffer_empty_len: 30
+clean_left_pos_x: 0         # PTFE wipe left position
+clean_left_pos_y: 130
+clean_right_pos_x: -5       # PTFE wipe right position
+clean_right_pos_y: 130
+clean_velocity: 12000
+box_need_clean_length: 60
+box_first_clean_length: 70
+box_need_clean_length_max: 80
+box_flush_model_fan_value: 50
+cut_velocity: 15000
+extrude_pos_x: -18.50       # purge position X
+extrude_pos_y: 130
+has_extrude_pos: 1
+safe_pos_y: 130
+check_cut_pos_x_max: 280
+switch_pin: !nozzle_mcu:PB1
+version: 1
+detour_pos_y: 261           # Y detour coordinate from cut to purge
+detour_y: True
+
+
+# === motor_control =========================================================
+# Loads extras/motor_control.py. Manages the X/Y closed-loop FOC servos over
+# the RS485 bus (X=0x81, Y=0x82).
+#
+# !!! HARDWARE NOTE for THIS repaired printer:
+#   The Y servo's RS485 transceiver is dead and Y now runs on a BTT S42C in
+#   plain STEP/DIR mode. The open motor_control.py TOLERATES the silent Y
+#   (logs + skips it, registers NO stall endstop) so the printer boots and
+#   homes; Y behaves as a normal STEP/DIR stepper via [stepper_y]. Leave
+#   motor_y_stall set as stock OR comment it; the open module does not arm a
+#   closed-loop stall endstop on Y. X remains a managed closed-loop servo.
+#
+# The full x_*/y_* FOC parameter table is reproduced from the stock
+# motor_control.cfg. The open module leaves the param PUSH disabled by default
+# (the servo retains its flashed params), so these mainly document intent.
+[motor_control]
+switch: 1
+retries: 4
+cut_pos_offset: -0.4
+motor_x_stall: PA8          # X servo stall-detect input
+motor_y_stall: PA6          # Y stall input -- UNCONNECTED after the S42C swap
+
+motor_x_dir:  !PB9,1
+motor_x_step: PB10,0
+motor_y_dir:  PB7,1
+motor_y_step: PB8,0
+
+# --- X FOC params (closed-loop servo @ 0x81) ---
+x_param_stall_mode: 2
+x_param_stall_cur_A: 0.70
+x_param_stall_pos_err_rad: 0.015
+x_param_ud_cal_set: 0.15
+x_param_motion_dir: 1.0
+x_param_encoder_calibtate_official_ud_cal_set: 0.15
+x_motor_param_R: 0.6
+x_motor_param_L: 0.001
+x_motor_param_Ke: 0.101859
+x_controller_param_en_feedforward_idiq: 1
+x_controller_param_en_feedforward_uduq: 1
+x_controller_pos_loop_pid_param_kp: 100.0
+x_controller_spd_loop_pid_param_kp: 0.085
+x_controller_spd_loop_pid_param_ki: 50.0
+x_controller_spd_loop_pid_param_kc: 0.5
+x_controller_spd_loop_pid_fal_param_en: 0
+x_controller_spd_loop_pid_fal_param_a: 0.7
+x_controller_spd_loop_pid_fal_param_zoom: 0.1
+x_controller_cur_loop_pid_param_kp: 2.0
+x_controller_cur_loop_pid_param_ki: 200.0
+x_controller_cur_loop_pid_param_kc: 0.5
+x_controller_cur_loop_pid_fal_param_en: 0
+x_controller_cur_loop_pid_fal_param_a: 1.2
+x_controller_cur_loop_pid_fal_param_zoom: 0.25
+x_controller_leso_param_b0k: 10
+x_controller_leso_param_z3k: 0
+x_controller_leso_param_wp: 4000
+x_controller_leso_param_ws: 4000
+x_controller_leso_param_wd: 400
+x_controller_fwc_param_en: 1
+x_controller_fwc_param_I_max: 5.5
+x_controller_fwc_param_wm_base: 100
+x_controller_cur_filter_param_en: 0
+x_controller_cur_filter_param_fc: 6000
+x_protection_param_protect_en: 1
+x_protection_param_prt_peak_cur_A: 999.0
+x_protection_param_prt_continuous_cur_A: 4.0
+x_protection_param_prt_continuous_time_s: 1.0
+x_protection_param_prt_over_speed_rad_s: 314.159271
+x_protection_param_prt_over_speed_time_s: 0.1
+x_protection_param_prt_track_max_err: 0.3
+x_protection_param_prt_track_err_time: 0.1
+x_protection_param_power_voltage_min: 20.0
+x_protection_param_mcu_temp_max: 115.0
+x_step_controller_param_subdivision: 16
+x_cmd_int_param_char_cmd_support: 1
+x_zazen_param_zazen_en: 1
+x_zazen_param_zazen_trigger_time_s: 1.0
+x_zazen_param_zazen_gain_spd_kp: 0.5
+x_zazen_param_zazen_gain_spd_ki: 0.5
+x_zazen_param_zazen_gain_cur_kp: 1.0
+x_zazen_param_zazen_gain_cur_ki: 1.0
+
+# --- Y FOC params (stock @ 0x82; NOT pushed on this printer, Y is now S42C STEP/DIR) ---
+y_param_stall_mode: 2
+y_param_stall_cur_A: 0.70
+y_param_stall_pos_err_rad: 0.015
+y_param_ud_cal_set: 0.15
+y_param_motion_dir: 1.0
+y_param_encoder_calibtate_official_ud_cal_set: 0.15
+y_motor_param_R: 0.780000
+y_motor_param_L: 0.001400
+y_motor_param_Ke: 0.098676
+y_controller_param_en_feedforward_idiq: 1
+y_controller_param_en_feedforward_uduq: 1
+y_controller_pos_loop_pid_param_kp: 100.0
+y_controller_spd_loop_pid_param_kp: 0.065
+y_controller_spd_loop_pid_param_ki: 50.0
+y_controller_spd_loop_pid_param_kc: 0.5
+y_controller_spd_loop_pid_fal_param_en: 0
+y_controller_spd_loop_pid_fal_param_a: 0.7
+y_controller_spd_loop_pid_fal_param_zoom: 0.1
+y_controller_cur_loop_pid_param_kp: 2.0
+y_controller_cur_loop_pid_param_ki: 200.0
+y_controller_cur_loop_pid_param_kc: 0.5
+y_controller_cur_loop_pid_fal_param_en: 0
+y_controller_cur_loop_pid_fal_param_a: 1.2
+y_controller_cur_loop_pid_fal_param_zoom: 0.25
+y_controller_leso_param_b0k: 10
+y_controller_leso_param_z3k: 0
+y_controller_leso_param_wp: 4000
+y_controller_leso_param_ws: 4000
+y_controller_leso_param_wd: 400
+y_controller_fwc_param_en: 1
+y_controller_fwc_param_I_max: 5.5
+y_controller_fwc_param_wm_base: 100
+y_controller_cur_filter_param_en: 0
+y_controller_cur_filter_param_fc: 6000
+y_protection_param_protect_en: 1
+y_protection_param_prt_peak_cur_A: 999.0
+y_protection_param_prt_continuous_cur_A: 4.0
+y_protection_param_prt_continuous_time_s: 1.0
+y_protection_param_prt_over_speed_rad_s: 314.159271
+y_protection_param_prt_over_speed_time_s: 0.1
+y_protection_param_prt_track_max_err: 0.3
+y_protection_param_prt_track_err_time: 0.1
+y_protection_param_power_voltage_min: 20.0
+y_protection_param_mcu_temp_max: 115.0
+y_step_controller_param_subdivision: 16
+y_zazen_param_zazen_en: 1
+y_zazen_param_zazen_trigger_time_s: 1.0
+y_zazen_param_zazen_gain_spd_kp: 0.5
+y_zazen_param_zazen_gain_spd_ki: 0.5
+y_zazen_param_zazen_gain_cur_kp: 1.0
+y_zazen_param_zazen_gain_cur_ki: 1.0
+
+
+# === steer =================================================================
+# Loads extras/steer.py (the CFS camera/steer disc selector, RS485 addr 0x41,
+# GET_STATE 0x0A heartbeat). Stock F018 declares the section with no params.
+[steer]
+
+
+# === external_material =====================================================
+# Loads extras/external_material.py (CFS external-material RFID reader, RS485
+# addr 0x11). Stock F018 does NOT ship this section; add it only if you have a
+# CFS external-material port. Uncomment to enable:
+# [external_material]

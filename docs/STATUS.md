@@ -1,0 +1,35 @@
+# Module status
+
+Honest per-module maturity for the unlocked stack. Last reviewed 2026-06-05.
+
+Maturity ladder: stub, scaffold, source-drafted, beta, release.
+"Tested on stock" means observed working on a stock Creality Hi, not a full verification of every code path. "Untested on hardware" means validated offline only (math, protocol, or load) and never run against a printer. No module here is a release.
+
+Grounding: ratings are taken from each module's own header in `extras/` and reconciled against the project's confirmed binary contracts (`prtouch_v3_wrapper` and `motor_control_wrapper` have ELF-recovered Cython contracts; the other four wrappers are still string-derived). Where a header's self-description and the reconciled contract disagree, this matrix follows the more conservative reading.
+
+## Matrix
+
+| Module | Klipper section | Replaces (.so) | Maturity | Known issues | Gate to next level |
+|---|---|---|---|---|---|
+| `serial_485.py` | `[serial_485 serial485]` | `serial_485_wrapper.cpython-39.so` | beta | Wire frame and CRC architecture-correct. RS485 DE/RE direction (TIOCSRS485 / `rts_on_send`) unconfirmed on bench: if device `0x81` never answers, this is the first suspect. Half-duplex completion path proven only via `auto_addr` usage. | Bench RS485 direction confirm, then exercise `register_response` / `add_send_data` under a second consumer. |
+| `creality_cfs.py` | `[creality_cfs]` | (CFS driver) | beta | Synchronous serial inside reactor callbacks can stall the reactor up to ~1 s during CFS operations. Must not run as a second owner of `/dev/ttyS5` alongside `serial_485` on the Hi. ~10 `BoxAction.communication_*` ops still need a live CFS capture to fill their codes. | Non-blocking transport or a confirmed single-bus-owner deploy; capture the remaining box ops. Bundled copy stays feature-parallel with `creality-cfs-klipper`. |
+| `prtouch_v3.py` | `[prtouch_v3]` | `prtouch_v3_wrapper.cpython-39.so` | source-drafted (pre-alpha) | Contract CONFIRMED from the binary. Contact-solve math byte-exact vs stock touches; buffer compression (count + 2-bit bitmap + signed-LE delta) byte-verified offline. Open against the confirmed contract: helper classes (`PrtouchPres`/`Apax`/`Step`) and their G-codes not yet ported; `unzip_data` should keep its `signed` parameter; temp-compensate arities; `get_z_compensation_value(self,pos)` must exist before any PROBE runs (the one live external caller). `home_start`/`home_wait` unproven on hardware. | Restore the contract-load-bearing signatures, add `get_z_compensation_value`, then a supervised live-probe shakedown with a mesh diff. Do not promote on offline validation alone. NOTE: this file is being finalized in a separate pass and added last; it may not be present in `extras/` yet. |
+| `motor_control.py` | `[motor_control]` | `motor_control_wrapper.cpython-39.so` | pre-alpha | FOC param engine DECODED (func `0x0E` read-addr, `0x0C` block-read, `0x06` param read/write/apply, float32-LE), 52-param map cross-validated. Scoped to a repaired printer: tolerates a missing servo, registers no stall endstop, makes post-home protection a no-op for absent motors. Known issue: ready-time bus I/O should be deferred. Does not implement the servo provision/flash driver; `motor_extruder_*` family and `MOTOR_SET_ADDR`/`MOTOR_FLASH_PARAM` are no-ops; no fault decode. Param PUSH disabled by default (board retains flashed params). | Defer the ready-handler read so it cannot block the reactor; decide transport (the binary tunnels `0xF7` via an MCU `transparent_send`, this port drives `serial_485` directly); then bench. |
+| `box.py` | `[box]` | `box_wrapper.cpython-39.so` | pre-alpha | 7 CONFIRMED commands wired through the shared `serial_485` transport; ~10 `communication_*` ops registered as logged stubs pending a live CFS capture; every `BOX_*` G-code registered so `box.cfg` loads. Known issue: `_handle_ready` probes boxes with synchronous RS485 I/O; ready-time bus I/O should be deferred. Full filament-change choreography (cut, retract, extrude, flush, clean) not implemented. | Defer the ready-handler probe off the `klippy:ready` path, capture the remaining op codes, then bench. Decide canonical box file (this shared-transport one vs the pyserial stub elsewhere in the project) and deprecate the other. |
+| `steer.py` | `[steer]` | already open (Creality shipped `steer_wrapper.py`) | source-drafted | Steer was not a withheld blob: Creality shipped the full `steer_wrapper.py` (the complete `SteerWrapper` class). This is a from-scratch reimplementation with four behavior-equivalent bug fixes (disable-heart flag, `is_shutdown` init, `LENGTH_ERR` retry, heart retry counter). Heartbeat GET_STATE timeout is long; on a wedged bus it can park the greenlet. | Lower the heartbeat timeout and add miss-counting, then bench against the steer assembly. |
+| `filament_rack.py` | `[filament_rack]` | `filament_rack_wrapper.cpython-39.so` | alpha (stub) | Intentional no-op. Keeps Klipper booting and accepts `FILAMENT_RACK_*` / `BOX_NOZZLE_*` as no-ops. Skips stock side effects (hotend_temp var, fan save/restore, nozzle-clean trigger). RFID protocol unmapped. | Implement only if you need on-printer pre-flush orchestration; otherwise a slicer purge macro covers it. |
+| `external_material.py` | `[external_material]` | (RFID reader) | stub | Reads the 40-char RFID payload (addr `0x11`, cmd `0x02`) and exposes vendor/color/material status. Field offsets inferred. | Confirm field layout against a real CFS box read. |
+| `auto_addr.py` | `[auto_addr]` | (auto-addressing) | source-drafted | Full `0xF7` auto-discovery, persistent UID table, online-state machine. Cross-checked against the 696-line on-device helper. Watch the config-section access path when driven from `motor_control` (use `has_section`, not `getsection`). | Run the discovery sequence against a live multi-box bus. |
+| `io_remap.py` | `[io_remap]` | (none, never a .so) | as-shipped | Creality's already-open GPL Python, included verbatim and attributed. GPIO pin-remap for X contact-homing via `nozzle_mcu`. | Not a reimplementation; no gate. Carried for a complete stack. |
+
+## Deploy guidance (honest)
+
+- Deployable core: `serial_485.py` + `creality_cfs.py`, with a single bus owner on `/dev/ttyS5`.
+- Boots and resolves commands but does not yet do the real work: `filament_rack.py`, `external_material.py`.
+- Not deploy-safe until the ready-handler bus I/O is deferred: `motor_control.py`, `box.py`.
+- Validated offline, unproven on hardware: `prtouch_v3.py`. Run only as a supervised shakedown.
+- Source drafts needing a capture before trust: `steer.py`, `auto_addr.py`.
+
+## Confirmed-contract coverage
+
+Two of the five closed wrappers have ELF-recovered, confirmed Cython contracts the ports are reconciled against: `prtouch_v3_wrapper` and `motor_control_wrapper`. The other three (`serial_485`, `box`, `filament_rack`) are still string-derived; their ports are architecture-correct but not yet reconciled against a recovered method table. `steer` was not a closed wrapper: Creality shipped its source as `steer_wrapper.py`.

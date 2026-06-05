@@ -1,0 +1,322 @@
+# motor_control_wrapper.py
+# Open reimplementation of Creality's motor_control_wrapper.cpython-39.so
+# Manages the Creality closed-loop FOC servos (X/Y) over the RS485 `serial_485` bus.
+#
+# *** Why this exists / the key behavioral change ***
+# Stock motor_control manages the X/Y closed-loop servos over RS485: at klippy:ready it runs
+# `motor_init` (read addr -> read ID blocks -> sweep+push the FOC param table), and during homing
+# it runs MOTOR_CHECK_PROTECTION_AFTER_HOME + (optionally) a closed-loop stall endstop.
+# On our Hi the Y servo's RS485 chip is fried (now a BTT S42C on plain STEP/DIR). Observed live:
+#   - At boot/ready, stock enumerates X fine and just times out on the silent Y -- it does NOT
+#     crash at boot (klippy reaches ready; only ~2 frames go to the silent Y).
+#   - The crash is HOMING-time: MOTOR_CHECK_PROTECTION_AFTER_HOME on the silent Y -> key798
+#     "exceeding maximum retry count", and the closed-loop stall endstop's home_start returns a
+#     bool -> AttributeError in homing.py -> klippy shutdown.
+# This reimplementation instead:
+#   - TOLERATES a missing motor (logs + skips it; that axis runs as a normal STEP/DIR stepper --
+#     exactly what the S42C is),
+#   - registers NO stall endstop (X homes on its real [stepper_x] endstop_pin: !PC7),
+#   - makes the post-home protection check a no-op for absent motors,
+#   - defines all MOTOR_* gcode commands the stock macros/UI call, and emits "All motors are
+#     normal" for the UI.
+# => X stays a managed closed-loop servo, Y runs on the S42C, the printer boots AND homes.
+#
+# *** Status: PROTOCOL DECODED (see the decoded motor-protocol notes). ***
+# The FOC param engine is fully decoded from a live X motor_init (klippy.log verbose logging) +
+# auto_addr_wrapper.py source: func 0x0E read-addr, 0x0C block-read, 0x06 param read/write/apply
+# (sub 0x02/0x01/0x03), float32-LE values. read_param/write_param/apply_params implement it. The
+# param PUSH is left DISABLED by default (board retains flashed params -> X moves+homes already;
+# enabling needs the idx->cfg-name map, a mechanical cross-ref of motor_control.cfg). Stall/version/
+# protection funcs only appear during homing/calibration -> still None, handlers no-op.
+#
+# Frame contract (serial_485 adds 0xF7 + CRC): pass bytes([addr, len, status, func, *data]).
+#   addr: X=0x81, Y=0x82  (NUM n -> 0x80+n)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later ; gitStoneLabs
+
+import logging, struct
+
+STATUS_OK = 0x00
+
+# --- function codes (DECODED 2026-06 from live X handshake; the motor capture work) ---
+FUNC_READ_ADDR  = 0x0E     # data [0x02] -> response data byte = the motor's address   (CONFIRMED)
+FUNC_BLOCK_READ = 0x0C     # data [block_id] -> 8-byte ID/info block                   (CONFIRMED)
+FUNC_PARAM      = 0x06     # FOC param engine; first data byte = sub-command (below)   (CONFIRMED)
+#   func 0x06 sub-commands:
+PARAM_WRITE = 0x01         # [01, idx, <value LE>]  -> device echoes stored value
+PARAM_READ  = 0x02         # [02, idx]              -> [<value LE>] (4B float32 / 2B int16 / 1B)
+PARAM_APPLY = 0x03         # [03]                   -> [0x01] OK (commit the swept params)
+# Only seen during homing/calibration (not on the boot wire yet) -> left None, handlers no-op:
+FUNC_STALL    = 0x11        # MOTOR_STALL_MODE: data [mode] 1=enter/2=exit -> echo  (CONFIRMED 2026-06)
+FUNC_PROTECT  = 0x0C        # MOTOR_CHECK_PROTECTION_AFTER_HOME = block-read block 0x0B (8B, all-0=OK)
+PROTECT_BLOCK = 0x0B
+FUNC_VERSION  = 0x0F        # MOTOR_VERSION: req [0x00] -> 12-byte version struct (CONFIRMED 2026-06)
+FUNC_FLASH    = None        # MOTOR_FLASH_PARAM (persist to motor NVM)
+
+# func 0x06 param index -> name (axis-agnostic; cfg prefixes x_/y_). VALIDATED 2026-06 by ordered-
+# pairing motor_control.cfg against the capture sweep (the parameter-mapping tooling; the motor capture work).
+PARAM_MAP = {
+    0x0c: 'param_stall_mode', 0x0d: 'param_stall_cur_A', 0x0e: 'param_stall_pos_err_rad',
+    0x14: 'param_ud_cal_set', 0x15: 'param_motion_dir',
+    0x17: 'param_encoder_calibtate_official_ud_cal_set',
+    0x29: 'motor_param_R', 0x2a: 'motor_param_L', 0x2b: 'motor_param_Ke',
+    0x42: 'controller_param_en_feedforward_idiq', 0x43: 'controller_param_en_feedforward_uduq',
+    0x46: 'controller_pos_loop_pid_param_kp',
+    0x56: 'controller_spd_loop_pid_param_kp', 0x57: 'controller_spd_loop_pid_param_ki',
+    0x59: 'controller_spd_loop_pid_param_kc', 0x5e: 'controller_spd_loop_pid_fal_param_en',
+    0x5f: 'controller_spd_loop_pid_fal_param_a', 0x61: 'controller_spd_loop_pid_fal_param_zoom',
+    0x66: 'controller_cur_loop_pid_param_kp', 0x67: 'controller_cur_loop_pid_param_ki',
+    0x69: 'controller_cur_loop_pid_param_kc', 0x6e: 'controller_cur_loop_pid_fal_param_en',
+    0x6f: 'controller_cur_loop_pid_fal_param_a', 0x71: 'controller_cur_loop_pid_fal_param_zoom',
+    0x74: 'controller_leso_param_b0k', 0x76: 'controller_leso_param_z3k',
+    0x77: 'controller_leso_param_wp', 0x78: 'controller_leso_param_ws', 0x79: 'controller_leso_param_wd',
+    0x7a: 'controller_fwc_param_en', 0x7b: 'controller_fwc_param_I_max',
+    0x7f: 'controller_fwc_param_wm_base', 0x80: 'controller_cur_filter_param_en',
+    0x82: 'controller_cur_filter_param_fc', 0xad: 'protection_param_protect_en',
+    0xb3: 'protection_param_prt_peak_cur_A', 0xb4: 'protection_param_prt_continuous_cur_A',
+    0xb5: 'protection_param_prt_continuous_time_s', 0xb6: 'protection_param_prt_over_speed_rad_s',
+    0xb7: 'protection_param_prt_over_speed_time_s', 0xbb: 'protection_param_prt_track_max_err',
+    0xbc: 'protection_param_prt_track_err_time', 0xbd: 'protection_param_power_voltage_min',
+    0xbe: 'protection_param_mcu_temp_max', 0xc8: 'step_controller_param_subdivision',
+    0xcc: 'cmd_int_param_char_cmd_support', 0xd9: 'zazen_param_zazen_en',
+    0xda: 'zazen_param_zazen_trigger_time_s', 0xdc: 'zazen_param_zazen_gain_spd_kp',
+    0xdd: 'zazen_param_zazen_gain_spd_ki', 0xde: 'zazen_param_zazen_gain_cur_kp',
+    0xdf: 'zazen_param_zazen_gain_cur_ki',
+}
+INT_PARAMS = frozenset({0x0c, 0x42, 0x43, 0x5e, 0x6e, 0x7a, 0x80, 0xad, 0xc8, 0xcc, 0xd9})  # int16
+NAME_TO_IDX = {v: k for k, v in PARAM_MAP.items()}
+
+AXES = ('x', 'y', 'z', 'z1', 'e')   # NUM order: x=1(0x81) y=2(0x82) ...
+
+
+def num_to_addr(num):
+    return 0x80 + int(num)
+
+
+class Motor_Control:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object('gcode')
+        self.switch = config.getint('switch', 1)
+        self.retries = config.getint('retries', 4)
+        self.push = config.getint('push', 0)   # 1 = re-push FOC params from cfg at ready (else keep flashed)
+        self.is_ready = False               # homing_override checks this before allowing G28
+        self._serial = None
+        self.present = []                   # motors that actually answered RS485
+        self.motors = self._parse_motor_config(config)
+
+        # Register every MOTOR_* command the stock macros / UI may call, so none ever throws
+        # "Unknown command" mid-homing. Explicit handlers where we have them; logged no-ops
+        # (pending capture) for the rest.
+        explicit = {
+            'MOTOR_READ_ADDR': self.cmd_MOTOR_READ_ADDR,
+            'MOTOR_STALL_MODE': self.cmd_MOTOR_STALL_MODE,
+            'MOTOR_CHECK_PROTECTION_AFTER_HOME': self.cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME,
+            'MOTOR_AUTO_CHECK_PROTECTION': self.cmd_MOTOR_AUTO_CHECK_PROTECTION,
+            'MOTOR_VERSION': self.cmd_MOTOR_VERSION,
+        }
+        all_cmds = ['MOTOR_BOOT', 'MOTOR_READ_ADDR', 'MOTOR_SET_ADDR', 'MOTOR_SYS_PARAM',
+                    'MOTOR_GET', 'MOTOR_VERSION', 'MOTOR_STALL_MODE',
+                    'MOTOR_CHECK_PROTECTION_AFTER_HOME', 'MOTOR_AUTO_CHECK_PROTECTION',
+                    'MOTOR_CLEAR_ERR_WARN_CODE', 'MOTOR_ENCODER_CALIBRATE_OFFICIAL',
+                    'MOTOR_ELEC_OFFSET_CALIBRATE', 'MOTOR_ELEC_OFFSET_CALIBRATE_ALL',
+                    'MOTOR_FLASH_PARAM', 'MOTOR_REBOOT', 'MOTOR_CONTROL', 'MOTOR_CHECK_CUT_POS',
+                    'MOTOR_READ_PIN_IO', 'MOTOR_READ_ALL_PIN_IO', 'MOTOR_VERIFY_SYS_PARAM',
+                    'MOTOR_CANCEL_PRINT']
+        for c in all_cmds:
+            if c in explicit:
+                self.gcode.register_command(c, explicit[c], desc="motor_control: " + c)
+            else:
+                self.gcode.register_command(c, self._make_noop(c), desc="motor_control: " + c)
+
+        self.printer.register_event_handler('klippy:ready', self._handle_ready)
+        logging.info("motor_control(open): %d configured motor(s): %s",
+                     len(self.motors), [m['name'] for m in self.motors])
+
+    # ---- config parse ----
+    def _parse_motor_config(self, config):
+        motors = []
+        for idx, axis in enumerate(AXES, start=1):
+            if config.get('motor_%s_dir' % axis, None) is None:
+                continue
+            motors.append({'name': axis, 'num': idx, 'addr': num_to_addr(idx),
+                           'params': self._collect_foc_params(config, axis)})
+        return motors
+
+    def _collect_foc_params(self, config, axis):
+        # Pull every "<axis>_..." FOC option as name->value (the name->ID map is in the .so;
+        # recover it from captured MOTOR_SYS_PARAM frames). TODO(capture).
+        out = {}
+        try:
+            opts = config.get_prefix_options(axis + '_')
+        except Exception:
+            opts = []
+        for opt in opts:
+            try:
+                out[opt] = config.getfloat(opt)
+            except Exception:
+                try:
+                    out[opt] = config.getint(opt)
+                except Exception:
+                    pass
+        return out
+
+    # ---- bus ----
+    def _bus(self):
+        if self._serial is None:
+            self._serial = self.printer.lookup_object('serial_485 serial485', None)
+        return self._serial
+
+    def _send(self, addr, func, data=(), timeout=0.1, retry=False):
+        bus = self._bus()
+        if bus is None or func is None:
+            return None
+        payload = bytes([addr, len(data) + 3, STATUS_OK, func]) + bytes(data)
+        return bus.cmd_send_data_with_response(payload, timeout, retry)
+
+    def read_addr(self, addr):
+        # CONFIRMED frame: f7 <addr> 04 00 0e 02 <crc> -> resp f7 <addr> 04 00 0e <addr> 00
+        resp = self._send(addr, FUNC_READ_ADDR, [0x02], timeout=0.1, retry=True)
+        if resp and len(resp) >= 6 and resp[1] == addr:
+            return resp[5]
+        return None
+
+    # ---- FOC param engine (func 0x06), decoded from live X motor_init ----
+    def read_param(self, addr, idx, timeout=0.05):
+        """func 0x06/READ -> raw value bytes (caller decodes float32-LE / int16-LE), or None."""
+        resp = self._send(addr, FUNC_PARAM, [PARAM_READ, idx & 0xFF], timeout=timeout, retry=True)
+        if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_PARAM:
+            return bytes(resp[5:-1])           # value = frame bytes between func and crc
+        return None
+
+    def write_param(self, addr, idx, value_bytes, timeout=0.05):
+        """func 0x06/WRITE -> device echoes stored value. value_bytes via f32()/i16()."""
+        data = [PARAM_WRITE, idx & 0xFF] + list(value_bytes)
+        resp = self._send(addr, FUNC_PARAM, data, timeout=timeout, retry=True)
+        if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_PARAM:
+            return bytes(resp[5:-1])
+        return None
+
+    def apply_params(self, addr, timeout=0.1):
+        """func 0x06/APPLY -> commit the swept params. True on 0x01 OK."""
+        resp = self._send(addr, FUNC_PARAM, [PARAM_APPLY], timeout=timeout, retry=True)
+        return bool(resp and len(resp) >= 6 and resp[5] == 0x01)
+
+    @staticmethod
+    def f32(value):                            # float -> 4 LE bytes
+        return struct.pack('<f', float(value))
+
+    @staticmethod
+    def i16(value):                            # int -> 2 LE bytes
+        return struct.pack('<h', int(value))
+
+    def read_version(self, addr, timeout=0.2):
+        """func 0x0F/[0x00] -> 12-byte version struct as a hex string, or None.  (CONFIRMED)"""
+        if FUNC_VERSION is None:
+            return None
+        resp = self._send(addr, FUNC_VERSION, [0x00], timeout=timeout, retry=True)
+        if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_VERSION:
+            return bytes(resp[5:-1]).hex(' ')
+        return None
+
+    def read_protection(self, addr, timeout=0.2):
+        """func 0x0C [0x0B] -> 8-byte protection block; all-zero = no fault.  (CONFIRMED)"""
+        resp = self._send(addr, FUNC_BLOCK_READ, [PROTECT_BLOCK], timeout=timeout, retry=True)
+        if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_BLOCK_READ:
+            return bytes(resp[5:-1])
+        return None
+
+    # ---- init at klippy:ready ----
+    def _handle_ready(self):
+        self.present = []
+        for m in self.motors:
+            got = self.read_addr(m['addr'])
+            if got is None:
+                logging.warning("motor_control: %s (0x%02x) silent on RS485 -> skipping "
+                                "(running as STEP/DIR, e.g. S42C)", m['name'], m['addr'])
+                self.gcode.respond_info("motor_control: %s not on RS485 - skipped" % m['name'])
+                continue
+            self.present.append(m)
+            self._configure_motor(m)
+        self.is_ready = True
+        self.gcode.respond_info("All motors are normal" if self.present
+                                else "motor_control: no RS485 motors (all STEP/DIR)")
+
+    def _decode_param(self, raw, is_int):
+        if raw is None:
+            return None
+        if is_int and len(raw) >= 2:
+            return struct.unpack('<h', raw[:2])[0]
+        if len(raw) >= 4:
+            return struct.unpack('<f', raw[:4])[0]
+        return raw[0] if raw else None
+
+    def _configure_motor(self, m):
+        # Real FOC param push, driven by the validated idx<->name map. Replicates stock motor_init:
+        # for each cfg param, READ the servo's current value; if it differs, WRITE the cfg value;
+        # then APPLY. GATED behind [motor_control] push:1 (default off) -- the board already runs on
+        # its flashed tune, so this is an optional refresh; we never silently re-tune a live servo.
+        if not self.push:
+            logging.info("motor_control: %s present (0x%02x); keeping board's flashed FOC tune "
+                         "(set [motor_control] push:1 to re-push from cfg)", m['name'], m['addr'])
+            return
+        written = 0
+        for opt, want in m['params'].items():
+            base = opt.split('_', 1)[1] if (opt.startswith('x_') or opt.startswith('y_')) else opt
+            idx = NAME_TO_IDX.get(base)
+            if idx is None:
+                continue
+            is_int = idx in INT_PARAMS
+            cur = self._decode_param(self.read_param(m['addr'], idx), is_int)
+            if cur is not None and abs(float(cur) - float(want)) <= max(1e-3, abs(float(want)) * 0.01):
+                continue                                  # already at desired value -> skip (like stock)
+            val_b = self.i16(want) if is_int else self.f32(want)
+            if self.write_param(m['addr'], idx, val_b) is not None:
+                written += 1
+        self.apply_params(m['addr'])
+        logging.info("motor_control: %s (0x%02x) re-pushed %d changed FOC params + applied",
+                     m['name'], m['addr'], written)
+
+    # ---- gcode handlers ----
+    def cmd_MOTOR_READ_ADDR(self, gcmd):
+        num = gcmd.get_int('NUM', 1)
+        a = self.read_addr(num_to_addr(num))
+        gcmd.respond_info("MOTOR_READ_ADDR NUM=%d -> %s"
+                          % (num, ('0x%02x' % a) if a is not None else 'NO RESPONSE'))
+
+    def cmd_MOTOR_STALL_MODE(self, gcmd):
+        # Real func = 0x11, data [1=enter / 2=exit] (CONFIRMED). We home X on the physical PC7
+        # endstop, so we deliberately do NOT put the servo into closed-loop stall mode -> no-op.
+        # This keeps homing on the real endstop and sidesteps the stall-endstop bool bug in homing.py.
+        logging.info("MOTOR_STALL_MODE DATA=%s (open: no-op by design; real func 0x11, PC7 homing)",
+                     gcmd.get_int('DATA', 2))
+
+    def cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME(self, gcmd):
+        # Real protection read (func 0x0C [0x0B]) for motors PRESENT on RS485; absent motors (the
+        # S42C on Y) are skipped -- this is exactly the path that key798-crashed in stock firmware.
+        for m in self.present:
+            blk = self.read_protection(m['addr'])
+            ok = blk is not None and not any(blk)
+            logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME %s (0x%02x): %s", m['name'], m['addr'],
+                         "OK" if ok else ("fault %s" % (blk.hex(' ') if blk else 'no-resp')))
+        if not self.present:
+            logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME: no RS485 motors (all STEP/DIR) - skipped")
+
+    def cmd_MOTOR_AUTO_CHECK_PROTECTION(self, gcmd):
+        logging.info("MOTOR_AUTO_CHECK_PROTECTION (open: stub)")
+
+    def cmd_MOTOR_VERSION(self, gcmd):
+        num = gcmd.get_int('NUM', 1)
+        ver = self.read_version(num_to_addr(num))
+        gcmd.respond_info("MOTOR_VERSION NUM=%d -> %s" % (num, ver if ver else 'NO RESPONSE'))
+
+    def _make_noop(self, name):
+        def _noop(gcmd):
+            logging.info("motor_control: %s (open: stub pending capture) %s",
+                         name, gcmd.get_commandline())
+        return _noop
+
+
+def load_config(config):
+    return Motor_Control(config)
