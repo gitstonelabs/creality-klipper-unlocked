@@ -38,6 +38,92 @@ import logging, struct
 
 STATUS_OK = 0x00
 
+# --- confirmed module constants (motor_control_wrapper.cython-api.md section 3) ---
+# Timeout values are confirmed static immediates in the .so (50 / 2000 / 60000 ms).
+# Kept in ms to match the contract names; helper _to_s() converts to the seconds that
+# serial_485.cmd_send_data_with_response expects.  (FLEET clean-room: values only,
+# from the contract table, not from the decompile.)
+TIMEOUT_SHORT_TIME_MS  = 50      # confirmed: quick addr/param read
+TIMEOUT_LONG_TIME_MS   = 2000    # confirmed: block read / version / protection
+TIMEOUT_LONGER_TIME_MS = 60000   # confirmed: calibrate / flash (long ops)
+
+
+def _to_s(ms):
+    return ms / 1000.0
+
+
+# --- confirmed servo fault enum + human-readable decode (cython-api.md section 3) ---
+# The bit index in the protection block maps to one ERR_NUM_* code.  motor_warning_dict
+# maps each code to plain-English text so a non-zero protection block logs a readable
+# fault instead of raw hex.  Names are confirmed from the string-tab; the English text
+# is written fresh here (clean-room) rather than lifted from the .so's CN UI strings.
+ERR_NUM_COMMUNICATION_ERR                   = 'ERR_NUM_COMMUNICATION_ERR'
+ERR_NUM_ENCODER_MUTATION                    = 'ERR_NUM_ENCODER_MUTATION'
+ERR_NUM_ENCODER_READ_ERR                    = 'ERR_NUM_ENCODER_READ_ERR'
+ERR_NUM_EXCESSIVE_POS_TRACKING_ERROR        = 'ERR_NUM_EXCESSIVE_POS_TRACKING_ERROR'
+ERR_NUM_HARDWARE_CURRENT_OVER_LIMIT         = 'ERR_NUM_HARDWARE_CURRENT_OVER_LIMIT'
+ERR_NUM_MCU_OVER_HEATING                    = 'ERR_NUM_MCU_OVER_HEATING'
+ERR_NUM_MOTOR_CHECK_M                       = 'ERR_NUM_MOTOR_CHECK_M'
+ERR_NUM_MOTOR_CHECK_O                       = 'ERR_NUM_MOTOR_CHECK_O'
+ERR_NUM_MOTOR_CHECK_U                       = 'ERR_NUM_MOTOR_CHECK_U'
+ERR_NUM_MOTOR_CHECK_V                       = 'ERR_NUM_MOTOR_CHECK_V'
+ERR_NUM_MOTOR_POWER_SUPPLY_TOO_LOW          = 'ERR_NUM_MOTOR_POWER_SUPPLY_TOO_LOW'
+ERR_NUM_POS_CMD_MUTATION                    = 'ERR_NUM_POS_CMD_MUTATION'
+ERR_NUM_POS_FDB_OVER_LIMIT                  = 'ERR_NUM_POS_FDB_OVER_LIMIT'
+ERR_NUM_SOFTWARE_CONTINUE_CURRENT_OVER_LIMIT = 'ERR_NUM_SOFTWARE_CONTINUE_CURRENT_OVER_LIMIT'
+ERR_NUM_SOFTWARE_PEAK_CURRENTOVER_LIMIT     = 'ERR_NUM_SOFTWARE_PEAK_CURRENTOVER_LIMIT'
+ERR_NUM_SPEED_FDB_CONTINUE_OVER_LIMIT       = 'ERR_NUM_SPEED_FDB_CONTINUE_OVER_LIMIT'
+
+motor_warning_dict = {
+    ERR_NUM_COMMUNICATION_ERR:                    'RS485 communication error',
+    ERR_NUM_ENCODER_MUTATION:                     'encoder reading jumped (mutation)',
+    ERR_NUM_ENCODER_READ_ERR:                     'encoder read error',
+    ERR_NUM_EXCESSIVE_POS_TRACKING_ERROR:         'excessive position tracking error',
+    ERR_NUM_HARDWARE_CURRENT_OVER_LIMIT:          'hardware current over limit',
+    ERR_NUM_MCU_OVER_HEATING:                     'servo MCU over-temperature',
+    ERR_NUM_MOTOR_CHECK_M:                        'motor self-check fault (M)',
+    ERR_NUM_MOTOR_CHECK_O:                        'motor self-check fault (O)',
+    ERR_NUM_MOTOR_CHECK_U:                        'motor self-check fault (U)',
+    ERR_NUM_MOTOR_CHECK_V:                        'motor self-check fault (V)',
+    ERR_NUM_MOTOR_POWER_SUPPLY_TOO_LOW:           'motor power supply too low',
+    ERR_NUM_POS_CMD_MUTATION:                     'position command mutation',
+    ERR_NUM_POS_FDB_OVER_LIMIT:                   'position feedback over limit',
+    ERR_NUM_SOFTWARE_CONTINUE_CURRENT_OVER_LIMIT: 'software continuous current over limit',
+    ERR_NUM_SOFTWARE_PEAK_CURRENTOVER_LIMIT:      'software peak current over limit',
+    ERR_NUM_SPEED_FDB_CONTINUE_OVER_LIMIT:        'speed feedback continuously over limit',
+}
+
+# Bit-index -> ERR_NUM_* for decoding an 8-byte protection block. The exact wire ordering
+# of bits within the block is NOT confirmed (cre-protocol-decoder gap), so decode_fault()
+# reports the raw hex alongside any decoded names and never suppresses the raw value.
+# This list is ordered as the enum appears in the contract; treat the index mapping as
+# UNVERIFIED until a faulting capture pins it.
+_ERR_NUM_BIT_ORDER = [
+    ERR_NUM_COMMUNICATION_ERR, ERR_NUM_ENCODER_MUTATION, ERR_NUM_ENCODER_READ_ERR,
+    ERR_NUM_EXCESSIVE_POS_TRACKING_ERROR, ERR_NUM_HARDWARE_CURRENT_OVER_LIMIT,
+    ERR_NUM_MCU_OVER_HEATING, ERR_NUM_MOTOR_CHECK_M, ERR_NUM_MOTOR_CHECK_O,
+    ERR_NUM_MOTOR_CHECK_U, ERR_NUM_MOTOR_CHECK_V, ERR_NUM_MOTOR_POWER_SUPPLY_TOO_LOW,
+    ERR_NUM_POS_CMD_MUTATION, ERR_NUM_POS_FDB_OVER_LIMIT,
+    ERR_NUM_SOFTWARE_CONTINUE_CURRENT_OVER_LIMIT, ERR_NUM_SOFTWARE_PEAK_CURRENTOVER_LIMIT,
+    ERR_NUM_SPEED_FDB_CONTINUE_OVER_LIMIT,
+]
+
+
+def decode_fault(block):
+    """Decode an 8-byte protection block into a list of human-readable fault strings.
+    Returns [] for an all-zero (healthy) block or None input. Bit->code ordering is an
+    UNVERIFIED assumption (see _ERR_NUM_BIT_ORDER); the caller logs raw hex too."""
+    if not block or not any(block):
+        return []
+    bits = int.from_bytes(bytes(block), 'little')
+    out = []
+    for i, code in enumerate(_ERR_NUM_BIT_ORDER):
+        if bits & (1 << i):
+            out.append(motor_warning_dict.get(code, code))
+    if not out:
+        out.append('unknown protection fault (no bit matched the assumed map)')
+    return out
+
 # --- function codes (DECODED 2026-06 from live X handshake; the motor capture work) ---
 FUNC_READ_ADDR  = 0x0E     # data [0x02] -> response data byte = the motor's address   (CONFIRMED)
 FUNC_BLOCK_READ = 0x0C     # data [block_id] -> 8-byte ID/info block                   (CONFIRMED)
@@ -90,6 +176,12 @@ AXES = ('x', 'y', 'z', 'z1', 'e')   # NUM order: x=1(0x81) y=2(0x82) ...
 
 
 def num_to_addr(num):
+    # WARNING: only X (num=1 -> 0x81) and Y (num=2 -> 0x82) are CONFIRMED as static
+    # immediates in the .so (cython-api.md section 3) and the live motor_control.cfg only
+    # defines x/y.  The 0x80+n arithmetic for z/z1/e (num 3/4/5 -> 0x83/0x84/0x85) is an
+    # UNVERIFIED assumption: the real MOTOR_NUM_TO_IO_ADDR table is a cre-protocol-decoder
+    # needs-capture item and may be non-contiguous.  foc_params.txt carries no num->addr
+    # map to cross-check.  Do NOT trust z/z1/e addressing until a capture confirms it.
     return 0x80 + int(num)
 
 
@@ -104,6 +196,7 @@ class Motor_Control:
         self.is_ready = False               # homing_override checks this before allowing G28
         self._serial = None
         self.present = []                   # motors that actually answered RS485
+        self._faults = {}                   # name -> [decoded fault strings]; for get_status
         self.motors = self._parse_motor_config(config)
 
         # Register every MOTOR_* command the stock macros / UI may call, so none ever throws
@@ -115,6 +208,11 @@ class Motor_Control:
             'MOTOR_CHECK_PROTECTION_AFTER_HOME': self.cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME,
             'MOTOR_AUTO_CHECK_PROTECTION': self.cmd_MOTOR_AUTO_CHECK_PROTECTION,
             'MOTOR_VERSION': self.cmd_MOTOR_VERSION,
+            # Safety/abort + raw-frame tokens, confirmed in cython-api.md section 3.
+            # ZDOWN_FORCE_STOP is the fail-unsafe abort path (binary: force_stop/web_force_stop);
+            # TRANSPARENT_SEND injects a raw operator frame (binary: transparent_send_gcmd).
+            'ZDOWN_FORCE_STOP': self.cmd_ZDOWN_FORCE_STOP,
+            'TRANSPARENT_SEND': self.cmd_TRANSPARENT_SEND,
         }
         all_cmds = ['MOTOR_BOOT', 'MOTOR_READ_ADDR', 'MOTOR_SET_ADDR', 'MOTOR_SYS_PARAM',
                     'MOTOR_GET', 'MOTOR_VERSION', 'MOTOR_STALL_MODE',
@@ -123,7 +221,9 @@ class Motor_Control:
                     'MOTOR_ELEC_OFFSET_CALIBRATE', 'MOTOR_ELEC_OFFSET_CALIBRATE_ALL',
                     'MOTOR_FLASH_PARAM', 'MOTOR_REBOOT', 'MOTOR_CONTROL', 'MOTOR_CHECK_CUT_POS',
                     'MOTOR_READ_PIN_IO', 'MOTOR_READ_ALL_PIN_IO', 'MOTOR_VERIFY_SYS_PARAM',
-                    'MOTOR_CANCEL_PRINT']
+                    'MOTOR_CANCEL_PRINT',
+                    # confirmed safety/abort + raw-frame tokens (WRONG-3 fix)
+                    'ZDOWN_FORCE_STOP', 'TRANSPARENT_SEND']
         for c in all_cmds:
             if c in explicit:
                 self.gcode.register_command(c, explicit[c], desc="motor_control: " + c)
@@ -168,7 +268,10 @@ class Motor_Control:
             self._serial = self.printer.lookup_object('serial_485 serial485', None)
         return self._serial
 
-    def _send(self, addr, func, data=(), timeout=0.1, retry=False):
+    def _send(self, addr, func, data=(), timeout=None, retry=False):
+        # timeout is in SECONDS (serial_485 contract). Default = confirmed short timeout.
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_SHORT_TIME_MS)
         bus = self._bus()
         if bus is None or func is None:
             return None
@@ -177,29 +280,37 @@ class Motor_Control:
 
     def read_addr(self, addr):
         # CONFIRMED frame: f7 <addr> 04 00 0e 02 <crc> -> resp f7 <addr> 04 00 0e <addr> 00
-        resp = self._send(addr, FUNC_READ_ADDR, [0x02], timeout=0.1, retry=True)
+        # quick read -> confirmed TIMEOUT_SHORT_TIME_MS (50ms)
+        resp = self._send(addr, FUNC_READ_ADDR, [0x02],
+                          timeout=_to_s(TIMEOUT_SHORT_TIME_MS), retry=True)
         if resp and len(resp) >= 6 and resp[1] == addr:
             return resp[5]
         return None
 
     # ---- FOC param engine (func 0x06), decoded from live X motor_init ----
-    def read_param(self, addr, idx, timeout=0.05):
+    def read_param(self, addr, idx, timeout=None):
         """func 0x06/READ -> raw value bytes (caller decodes float32-LE / int16-LE), or None."""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_SHORT_TIME_MS)   # confirmed: quick param read
         resp = self._send(addr, FUNC_PARAM, [PARAM_READ, idx & 0xFF], timeout=timeout, retry=True)
         if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_PARAM:
             return bytes(resp[5:-1])           # value = frame bytes between func and crc
         return None
 
-    def write_param(self, addr, idx, value_bytes, timeout=0.05):
+    def write_param(self, addr, idx, value_bytes, timeout=None):
         """func 0x06/WRITE -> device echoes stored value. value_bytes via f32()/i16()."""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_SHORT_TIME_MS)   # confirmed: quick param write
         data = [PARAM_WRITE, idx & 0xFF] + list(value_bytes)
         resp = self._send(addr, FUNC_PARAM, data, timeout=timeout, retry=True)
         if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_PARAM:
             return bytes(resp[5:-1])
         return None
 
-    def apply_params(self, addr, timeout=0.1):
+    def apply_params(self, addr, timeout=None):
         """func 0x06/APPLY -> commit the swept params. True on 0x01 OK."""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_LONG_TIME_MS)    # confirmed: commit is a longer op
         resp = self._send(addr, FUNC_PARAM, [PARAM_APPLY], timeout=timeout, retry=True)
         return bool(resp and len(resp) >= 6 and resp[5] == 0x01)
 
@@ -211,8 +322,10 @@ class Motor_Control:
     def i16(value):                            # int -> 2 LE bytes
         return struct.pack('<h', int(value))
 
-    def read_version(self, addr, timeout=0.2):
+    def read_version(self, addr, timeout=None):
         """func 0x0F/[0x00] -> 12-byte version struct as a hex string, or None.  (CONFIRMED)"""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_LONG_TIME_MS)    # confirmed: block read = longer op
         if FUNC_VERSION is None:
             return None
         resp = self._send(addr, FUNC_VERSION, [0x00], timeout=timeout, retry=True)
@@ -220,8 +333,10 @@ class Motor_Control:
             return bytes(resp[5:-1]).hex(' ')
         return None
 
-    def read_protection(self, addr, timeout=0.2):
+    def read_protection(self, addr, timeout=None):
         """func 0x0C [0x0B] -> 8-byte protection block; all-zero = no fault.  (CONFIRMED)"""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_LONG_TIME_MS)    # confirmed: block read = longer op
         resp = self._send(addr, FUNC_BLOCK_READ, [PROTECT_BLOCK], timeout=timeout, retry=True)
         if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_BLOCK_READ:
             return bytes(resp[5:-1])
@@ -229,6 +344,18 @@ class Motor_Control:
 
     # ---- init at klippy:ready ----
     def _handle_ready(self):
+        # BLOCKER FIX (WRONG-2 / B2): klippy:ready handlers run under
+        # reactor.assert_no_pause(); the RS485 read_addr loop below ends in
+        # serial_485.send_with_response -> completion.wait() -> reactor.pause(), which
+        # raises ReactorError("reactor pause disabled") every boot.  Defer the blocking
+        # I/O to a reactor callback that dispatches AFTER ready, outside assert_no_pause.
+        # Same pattern serial_485 / creality_cfs / steer use.  How to revert: inline the
+        # _do_ready_io body back here.
+        self.reactor.register_callback(self._do_ready_io)
+
+    def _do_ready_io(self, eventtime):
+        # Runs in a later reactor dispatch (pause allowed). Probe each configured motor;
+        # tolerate a silent one (it runs as STEP/DIR, e.g. the S42C on Y).
         self.present = []
         for m in self.motors:
             got = self.read_addr(m['addr'])
@@ -295,11 +422,25 @@ class Motor_Control:
     def cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME(self, gcmd):
         # Real protection read (func 0x0C [0x0B]) for motors PRESENT on RS485; absent motors (the
         # S42C on Y) are skipped -- this is exactly the path that key798-crashed in stock firmware.
+        self._faults = {}                       # name -> [fault strings]; surfaced by get_status
         for m in self.present:
             blk = self.read_protection(m['addr'])
             ok = blk is not None and not any(blk)
-            logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME %s (0x%02x): %s", m['name'], m['addr'],
-                         "OK" if ok else ("fault %s" % (blk.hex(' ') if blk else 'no-resp')))
+            if ok:
+                logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME %s (0x%02x): OK",
+                             m['name'], m['addr'])
+            elif blk is None:
+                logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME %s (0x%02x): no-resp",
+                             m['name'], m['addr'])
+            else:
+                # Fix 3: decode the block to human-readable ERR_NUM_* names, keep raw hex too.
+                faults = decode_fault(blk)
+                self._faults[m['name']] = faults
+                logging.warning("MOTOR_CHECK_PROTECTION_AFTER_HOME %s (0x%02x): FAULT %s "
+                                "[raw %s]", m['name'], m['addr'], ', '.join(faults),
+                                blk.hex(' '))
+                gcmd.respond_info("motor_control: %s fault: %s"
+                                  % (m['name'], ', '.join(faults)))
         if not self.present:
             logging.info("MOTOR_CHECK_PROTECTION_AFTER_HOME: no RS485 motors (all STEP/DIR) - skipped")
 
@@ -310,6 +451,70 @@ class Motor_Control:
         num = gcmd.get_int('NUM', 1)
         ver = self.read_version(num_to_addr(num))
         gcmd.respond_info("MOTOR_VERSION NUM=%d -> %s" % (num, ver if ver else 'NO RESPONSE'))
+
+    # ---- safety / abort + raw-frame (Fix 2: confirmed ZDOWN_FORCE_STOP / TRANSPARENT_SEND) ----
+    def cmd_ZDOWN_FORCE_STOP(self, gcmd):
+        # Confirmed abort token (binary: force_stop / web_force_stop).  Fail-SAFE behavior:
+        # immediately halt motion regardless of RS485 motor state.  We disable steppers and
+        # request a printer shutdown so a faulting/jammed axis cannot keep driving.  We do NOT
+        # depend on any RS485 motor answering (the whole point of an abort is that it works
+        # even when a servo is silent/faulted).
+        logging.warning("ZDOWN_FORCE_STOP: operator/abort force-stop requested")
+        gcmd.respond_info("ZDOWN_FORCE_STOP: force-stopping motion")
+        try:
+            # M112-equivalent: emergency stop via the printer's shutdown path.
+            self.printer.invoke_shutdown("ZDOWN_FORCE_STOP (motor_control abort)")
+        except Exception:
+            logging.exception("ZDOWN_FORCE_STOP: invoke_shutdown failed")
+
+    def web_force_stop(self, web_request=None):
+        # Confirmed binary name; web entry to the same abort path.  Callable from a web hook.
+        logging.warning("web_force_stop: abort requested")
+        try:
+            self.printer.invoke_shutdown("web_force_stop (motor_control abort)")
+        except Exception:
+            logging.exception("web_force_stop: invoke_shutdown failed")
+
+    def cmd_TRANSPARENT_SEND(self, gcmd):
+        # Confirmed token (binary: transparent_send_gcmd).  Send a raw operator-supplied frame
+        # body [addr,len,status,func,*data] through serial_485 (which adds 0xF7 + CRC-8).  The
+        # operator passes hex bytes in DATA=, e.g. TRANSPARENT_SEND DATA=81040 00e02 ... ; we
+        # accept space- or comma-separated hex bytes.  This deliberately does NO frame
+        # validation beyond byte-parsing -- it is the raw poke path.
+        raw = gcmd.get('DATA', '')
+        toks = raw.replace(',', ' ').split()
+        try:
+            payload = bytes(int(t, 16) for t in toks)
+        except ValueError:
+            gcmd.respond_info("TRANSPARENT_SEND: DATA must be hex bytes (e.g. DATA='81 04 00 0e 02')")
+            return
+        if not payload:
+            gcmd.respond_info("TRANSPARENT_SEND: empty DATA")
+            return
+        bus = self._bus()
+        if bus is None:
+            gcmd.respond_info("TRANSPARENT_SEND: serial_485 bus not available")
+            return
+        # Confirmed long timeout for an arbitrary operator frame.
+        resp = bus.cmd_send_data_with_response(payload, _to_s(TIMEOUT_LONG_TIME_MS), False)
+        gcmd.respond_info("TRANSPARENT_SEND tx=%s -> rx=%s"
+                          % (payload.hex(' '),
+                             (bytes(resp).hex(' ') if resp else 'NO RESPONSE')))
+
+    def transparent_send_gcmd(self, gcmd):
+        # Confirmed binary method name; alias to the registered handler.
+        return self.cmd_TRANSPARENT_SEND(gcmd)
+
+    # ---- Klipper status (Fix 3: confirmed get_status surface) ----
+    def get_status(self, eventtime=None):
+        # Confirmed binary surface (get_status). Dict keys were needs-capture, so these are
+        # the port's own status keys (Moonraker/UI can read them; not claimed bit-faithful).
+        return {
+            'is_ready': self.is_ready,
+            'present': [m['name'] for m in self.present],
+            'configured': [m['name'] for m in self.motors],
+            'faults': getattr(self, '_faults', {}),
+        }
 
     def _make_noop(self, name):
         def _noop(gcmd):

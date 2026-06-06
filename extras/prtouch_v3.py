@@ -1,5 +1,25 @@
 # prtouch_v3.py — ProTouch v3 GPL-3.0 replacement for prtouch_v3_wrapper.cpython-39.so
 #
+# Version: 1.3 (2026-06-06)
+#
+# v1.3 contract-surface fixes (from prtouch_v3_wrapper.cython-api.md /
+#   prtouch_v3_wrapper.contract-diff.md §5). Signature fixes only; behavior preserved:
+#   - #1 calc_z: the 5-arg strain->Z contact solver was mislabeled calc_z. Renamed it
+#     _calc_contact_z and added the real contract calc_z(self, x, y) -> float (per-XY
+#     mesh/twist lookup, delegates to bed_mesh z_mesh, else 0.0). Re-verified NO caller
+#     binds prtouch.calc_z(x, y) in the deployed tree. Also added get_z_compensation_value
+#     (pos), which probe.py calls on this object every probe via the axis_twist_compensation
+#     hook -- previously missing, which would AttributeError on every probe.
+#   - #2 unzip_data: restored the contract signature unzip_data(self, data, signed) ->
+#     list (decodes ONE buffer per the flag). _unzip_buf kept as the internal codec; a
+#     new _unzip_response splits a read_prtouch_* dict and calls unzip_data twice
+#     (ticks signed=False, datas signed=True).
+#   - #3 temp compensate: restored the two distinct contract arities
+#     get_temperature_compensate(self, noz_temp, start_temp) and
+#     get_temp_compensate(self, noz_temp); temps fall back to heater smoothed_temp when
+#     omitted so internal no-arg call sites still work.
+#   - axis_twist_compensation add_object: documented as the intentional stock Z-comp
+#     hook (not a startup crash); caller check recorded at load_config.
 # Version: 1.2 (2026-06-04)
 #
 # Copyright (C) 2026  gitStoneLabs
@@ -631,14 +651,15 @@ class PRTouchEndstopWrapper:
             n = int(r.get("len", 0))
             if n <= 0:
                 break
-            t, d = self.unzip_data(r)
+            # FIX #2: unzip_data now decodes ONE buffer; split the response here.
+            t, d = self._unzip_response(r)
             ticks.extend(t)
             datas.extend(d)
             idx += n
         return ticks, datas
 
     def _calc_z_from_buffers(self):
-        """Run calc_z on the buffers from _read_buffers. Pressure ticks are on the
+        """Run the contact-Z solver on the buffers from _read_buffers. Pressure ticks are on the
         nozzle_mcu clock and step ticks on the main mcu clock, so each series is
         referenced to its OWN last sample (= the contact instant) and divided by its
         OWN clock, giving a common contact-relative time base. Step counts -> mm via
@@ -657,7 +678,8 @@ class PRTouchEndstopWrapper:
         pres_time = [(tk - p_ref) / self._mcu_freq for tk in p_ticks]
         step_time = [(tk - s_ref) / self._main_freq for tk in s_ticks]
         step_data = [v * step_mm for v in s_data]
-        return self.calc_z(p_data, pres_time, step_data, step_time)
+        # FIX #1: contact solver renamed calc_z -> _calc_contact_z.
+        return self._calc_contact_z(p_data, pres_time, step_data, step_time)
 
     def get_status(self, eventtime):
         return {
@@ -677,23 +699,46 @@ class PRTouchEndstopWrapper:
 
     # ----- temperature compensation ---------------------------------
 
-    def get_temperature_compensate(self):
-        """Calculate Z-offset adjustment for current hotend temperature.
+    # FIX #3 (2026-06-06, contract prtouch_v3_wrapper.cython-api.md §2.1/§5):
+    # the binary exposes TWO distinct methods with temps as parameters:
+    #   get_temperature_compensate(self, noz_temp, start_temp)   (2 temps)
+    #   get_temp_compensate(self, noz_temp)                      (1 temp, distinct VA)
+    # The prior port collapsed both to a zero-arg reader + alias, so any caller
+    # passing measured temps (e.g. get_temp_compensate(250)) raised TypeError. Both
+    # are restored with the contract arities. When a temp is omitted (None) we fall
+    # back to the heater smoothed_temp so the existing internal/no-arg call sites
+    # still work without a measured temperature to hand in.
 
-        Quadratic compensation: A*delta^2 + B*delta, where delta is
-        clamped temperature minus reference temperature.
-
-        Returns 0 if hotend not bound (e.g., during config probe).
-        """
-        T_ref, T_max, A, B = self.prth_tmp_comp
+    def _smoothed_noz_temp(self):
+        """Current hotend temperature, or None if the heater is not yet bound."""
         if self.heater_hot is None:
+            return None
+        return self.heater_hot.smoothed_temp
+
+    def get_temperature_compensate(self, noz_temp=None, start_temp=None):
+        """Z-offset adjustment for the nozzle temperature, relative to start_temp.
+
+        Quadratic: A*delta^2 + B*delta, delta = clamped(noz_temp) - reference.
+        Contract signature get_temperature_compensate(self, noz_temp, start_temp).
+        noz_temp omitted -> current heater smoothed_temp; start_temp omitted ->
+        the configured reference (prth_tmp_comp[0]). Returns 0 if no temperature is
+        available (e.g. during the config-time probe before the heater is bound)."""
+        T_ref_cfg, T_max, A, B = self.prth_tmp_comp
+        if noz_temp is None:
+            noz_temp = self._smoothed_noz_temp()
+        if noz_temp is None:
             return 0.
-        T = max(T_ref, min(T_max, self.heater_hot.smoothed_temp))
+        T_ref = T_ref_cfg if start_temp is None else start_temp
+        T = max(T_ref, min(T_max, noz_temp))
         delta = T - T_ref
         return A * delta * delta + B * delta
 
-    # Back-compat alias (some upstream code calls the shorter name)
-    get_temp_compensate = get_temperature_compensate
+    def get_temp_compensate(self, noz_temp=None):
+        """Z-offset adjustment for the nozzle temperature against the configured
+        reference. Contract signature get_temp_compensate(self, noz_temp); a DISTINCT
+        method from get_temperature_compensate (binary impl VA 0x019d50), not an
+        alias. noz_temp omitted -> current heater smoothed_temp."""
+        return self.get_temperature_compensate(noz_temp, None)
 
     # ----- probing math (ported from Creality GPL-3.0 prtouch.py v1) -----
 
@@ -787,14 +832,41 @@ class PRTouchEndstopWrapper:
         f = _RCLFilter(self.lft_k1_cal).ftr_val(f)
         return f
 
-    # NOTE: this calc_z is the per-touch CONTACT-height solver (byte-exact to the
-    # stock contact math). The binary's prtouch class also exposes a separate
-    # calc_z(x, y) that is a per-XY mesh/twist lookup. In the deployed Creality
-    # Klipper nothing calls the prtouch object's calc_z(x, y): every calc_z(x, y)
-    # caller (bed_mesh.py, prtouch.py) targets bed_mesh's own z_mesh.calc_z, an
-    # unrelated object. So this contact solver is safe under the calc_z name; do
-    # not rename it without a confirmed external caller.
-    def calc_z(self, pres_raw, pres_time, step_data, step_time, speed=None):
+    # FIX #1 (2026-06-06, contract prtouch_v3_wrapper.cython-api.md §2.1/§5 #1):
+    # the contract's public calc_z(self, x, y) -> float is a per-XY mesh/twist
+    # Z-correction LOOKUP. Delegate to bed_mesh's active z_mesh.calc_z(x, y) when a
+    # mesh is loaded (that object returns 0. when no mesh table exists), else 0.0.
+    def calc_z(self, x, y):
+        """Per-XY mesh/twist Z-correction (mm). Contract signature calc_z(self, x, y).
+        Delegates to the active bed_mesh ZMesh; 0.0 when no bed_mesh / no mesh."""
+        bed_mesh = self.printer.lookup_object("bed_mesh", None)
+        z_mesh = getattr(bed_mesh, "z_mesh", None) if bed_mesh is not None else None
+        if z_mesh is not None:
+            return z_mesh.calc_z(x, y)
+        return 0.
+
+    def get_z_compensation_value(self, pos):
+        """Z compensation probe.py adds to each probe result. Klipper's probe.py does
+        lookup_object('axis_twist_compensation', None).get_z_compensation_value(pos);
+        load_config registers THIS object under that name, so this method must exist
+        or every probe raises AttributeError. Routes through calc_z(x, y)."""
+        return self.calc_z(pos[0], pos[1])
+
+    # FIX #1 (cont.): per-touch CONTACT-height solver, renamed from calc_z ->
+    # _calc_contact_z. The binary's public calc_z(self, x, y) is a per-XY mesh/twist
+    # Z-correction LOOKUP, not this 5-arg strain->Z solver, so the contact math is
+    # given its own internal name and the contract calc_z(x, y) is added below.
+    # CALLER CHECK (re-verified 2026-06-06 against the deployed F018 Klipper tree at
+    # printer-artifacts/rootfs-backup/usr/share/klipper): NO caller binds
+    # prtouch.calc_z(x, y). Every .calc_z( in the tree is on bed_mesh's z_mesh
+    # (bed_mesh.py:212,806; Creality's prtouch.py:557 = obj.bed_mesh.z_mesh.calc_z),
+    # and homing.py:166 calc_z(self, offz) is a different one-arg method on
+    # HomingMove. So renaming the contact solver breaks nothing. The reason a real
+    # calc_z(x, y) is still needed: probe.py calls
+    # axis_twist_compensation.get_z_compensation_value(pos) on every probe, and
+    # load_config registers THIS object as axis_twist_compensation -- without the
+    # mesh-lookup surface that probe path raises AttributeError.
+    def _calc_contact_z(self, pres_raw, pres_time, step_data, step_time, speed=None):
         """Bed-contact height in mm, byte-exact to the stock prtouch_v3 .so as
         reverse-engineered from the prth_msg_show capture (see
         the prtouch orchestration notes). Verified against 90 stock
@@ -830,7 +902,7 @@ class PRTouchEndstopWrapper:
                  key=lambda k: abs(step_time[k] - best_time))
         z = step_data[si] + step_time[si] * speed
         self.last_z_result = z
-        self.print_msg("calc_z", "best_indx=%d best_time=%.4f Z=%.4f"
+        self.print_msg("_calc_contact_z", "best_indx=%d best_time=%.4f Z=%.4f"
                        % (bi, best_time, z))
         return z
 
@@ -871,18 +943,28 @@ class PRTouchEndstopWrapper:
         # (move + start_prtouch_pres/step + calc_z); wired in the validation phase.
         pass
 
-    def unzip_data(self, params):
-        """Decode one read_prtouch_* response into (ticks, datas) lists.
+    # FIX #2 (2026-06-06, contract prtouch_v3_wrapper.cython-api.md §2.1/§5):
+    # restore the binary's public signature unzip_data(self, data, signed) -> list.
+    # `data` is ONE raw firmware buffer; `signed` selects signed vs unsigned
+    # little-endian delta decode. The read path calls it twice (ticks signed=False,
+    # datas signed=True). The internal codec stays in _unzip_buf (kept). The prior
+    # (self, params)->(ticks,datas) tuple shape did not match the contract and could
+    # not be bound by a caller doing unzip_data(buf, 0)/unzip_data(buf, 1).
+    def unzip_data(self, data, signed):
+        """Decode ONE read_prtouch_* compressed buffer into a list of samples.
 
-        ticks decode UNSIGNED (signed=False) and datas SIGNED. The 4-byte first
-        tick sample can exceed 0x7FFFFFFF; decoding it signed flips it negative and
-        corrupts the clock base that _calc_z_from_buffers divides by. This mirrors
-        the binary's unzip_data(self, data, signed), called once per stream with
-        the right flag. Nothing outside this module binds to it by name (verified
-        against the deployed Klipper tree), so the (ticks, datas) tuple shape is
-        kept rather than matching the binary's single-buffer signature."""
-        return (self._unzip_buf(params.get("ticks", b""), signed=False),
-                self._unzip_buf(params.get("datas", b""), signed=True))
+        Matches the binary's unzip_data(self, data, signed). `signed` selects the
+        little-endian interpretation: pass signed=False for the tick timestamp base
+        (the 4-byte first sample can exceed 0x7FFFFFFF and would flip negative if
+        decoded signed, corrupting the clock base) and signed=True for the pressure
+        and step value streams (cumulative signed deltas)."""
+        return self._unzip_buf(data, signed=signed)
+
+    def _unzip_response(self, params):
+        """Internal: split one read_prtouch_* response dict into (ticks, datas),
+        decoding ticks unsigned and datas signed via the contract unzip_data."""
+        return (self.unzip_data(params.get("ticks", b""), False),
+                self.unzip_data(params.get("datas", b""), True))
 
     @staticmethod
     def _unzip_buf(buf, signed=True):
@@ -1011,6 +1093,18 @@ class PRTouchEndstopWrapper:
 def load_config(config):
     """Entry point — Klipper calls this when `[prtouch_v3]` is in printer.cfg."""
     prtouch = PRTouchEndstopWrapper(config)
+    # add_object('axis_twist_compensation', prtouch) is the INTENTIONAL stock
+    # Z-compensation hook, NOT a startup crash. Verified 2026-06-06 against the
+    # deployed F018 Klipper tree (printer-artifacts/rootfs-backup/usr/share/klipper):
+    #   - Printer.add_object raises config_error (key123) only if the name already
+    #     exists; this is the ONLY writer of 'axis_twist_compensation' in the tree.
+    #   - There is no extras/axis_twist_compensation.py module and the F018
+    #     printer.cfg has no [axis_twist_compensation] section, so Klipper never
+    #     auto-creates a colliding object. The stock prtouch_v3 shim registers it
+    #     the same way.
+    #   - probe.py then does lookup_object('axis_twist_compensation', None) and calls
+    #     .get_z_compensation_value(pos) per probe (now implemented above), so this
+    #     registration is required, not a bug.
     config.get_printer().add_object("axis_twist_compensation", prtouch)
     config.get_printer().add_object(
         "probe", probes.PrinterProbe(config, prtouch)
