@@ -164,8 +164,15 @@ class MultiColorMeterialBoxWrapper:
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
 
-        # Read EVERY [box] option so Klipper's config-option check passes (values feed the
-        # not-yet-ported choreography; stored verbatim for now).
+        # Clean-room note (2026-06-06): this stores the OPERATOR'S OWN values from
+        # their printer.cfg [box] section (config.get returns the user's config
+        # strings), captured so Klipper's strict config-option check passes and so
+        # the values are available when the cut->retract->extrude->flush choreography
+        # is ported. These are user-supplied config strings, NOT protocol bytes and
+        # NOT any fragment copied from Creality's box_wrapper.so -- the [box] option
+        # NAMES come from the stock box.cfg config surface, the VALUES are whatever
+        # the user set. ("verbatim" previously here only meant "copied through
+        # unparsed"; reworded to remove any implication of copied source.)
         self.params = {}
         for opt in config.get_prefix_options(""):
             try:
@@ -197,7 +204,19 @@ class MultiColorMeterialBoxWrapper:
 
     # ---- lifecycle ----
     def _handle_ready(self):
-        # Probe boxes once; tolerate a missing/silent CFS (no crash).
+        # B1 fix (2026-06-06): the klippy:ready handler runs under
+        # reactor.assert_no_pause(); doing blocking RS485 I/O here raises
+        # ReactorError at every boot. Defer the probe into a reactor callback
+        # that dispatches AFTER ready, outside assert_no_pause -- same shape as
+        # creality_cfs._handle_ready / steer._on_ready. Register only here; no
+        # bus I/O. Revert: move the loop from _deferred_probe back into this
+        # method and drop the register_callback line.
+        self.reactor.register_callback(self._deferred_probe)
+
+    def _deferred_probe(self, eventtime):
+        # Runs as a reactor callback (post-ready, no assert_no_pause), so the
+        # blocking get_box_state reads are legal here. Probe boxes once and
+        # tolerate a missing/silent CFS (no crash).
         found = 0
         for addr in range(ADDR_BOX_MIN, self.box_count + 1):
             st = self.action.get_box_state(addr)
@@ -207,6 +226,7 @@ class MultiColorMeterialBoxWrapper:
                 logging.info("box(open): box 0x%02x online, state=%s", addr, st["name"])
         self.gcode.respond_info("box(open): %d CFS box(es) online" % found if found
                                 else "box(open): no CFS boxes responding (bus idle)")
+        return self.reactor.NEVER
 
     # ---- explicit (RS485-decoded) handlers ----
     def _addr(self, gcmd):

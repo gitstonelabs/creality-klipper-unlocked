@@ -1,5 +1,11 @@
 # steer.py — GPL-3.0 replacement for steer_wrapper.cpython-39.so
 #
+# Version: 1.1 — 2026-06-06
+#   [M4] Heartbeat hang fix: GET_STATE (0x0A) poll timeout cut from 3600 s to
+#   2 s, and the heartbeat now counts consecutive misses and backs off (one
+#   warning, disable) after `heartbeat_max_misses` (default 3) instead of
+#   parking the greenlet on a wedged or absent bus. Re-arms on the next
+#   successful steer command. See _heartbeat_loop and CMD_TIMEOUTS.
 # Version: 1.0 — 2026-05-28
 #
 # Copyright (C) 2026  gitStoneLabs
@@ -72,6 +78,7 @@
 #   default_addr: 0x41
 #   heartbeat_interval: 5.0
 #   max_timeouts_before_disconnect: 5
+#   heartbeat_max_misses: 3
 #
 # See: https://github.com/gitstonelabs/
 
@@ -124,11 +131,22 @@ TIMEOUT_MAX = 3600
 
 CMD_TIMEOUTS = {
     "CREATE_CONNECT": TIMEOUT_SHORT,
-    "GET_STATE": TIMEOUT_MAX,
+    # [M4 2026-06-06 gitStoneLabs] GET_STATE is the heartbeat poll (opcode 0x0A).
+    # It was TIMEOUT_MAX (3600 s): on a wedged or absent bus a single poll
+    # parked the heartbeat greenlet for up to an hour. A heartbeat must fail
+    # fast, so it now uses TIMEOUT_SHORT (2 s) and relies on the consecutive-
+    # miss back-off in SteerWrapper._heartbeat_loop instead of a long block.
+    # Revert: set this back to TIMEOUT_MAX to restore the original 1-hour park.
+    "GET_STATE": TIMEOUT_SHORT,
     "CPU_RESET": TIMEOUT_SHORT,
     "GET_CAMERA_MODULE": TIMEOUT_SHORT,
     "SET_BOX_MODE": TIMEOUT_SHORT,
 }
+
+# [M4] Consecutive heartbeat misses tolerated before we stop hammering the bus.
+# After this many back-to-back GET_STATE timeouts the heartbeat logs one
+# warning and disables itself (it can be re-armed by a successful command).
+DEFAULT_HEARTBEAT_MAX_MISSES = 3
 
 # Number of transmit retries on CRC/length errors before giving up.
 TRANSMIT_RETRY_COUNT = 5
@@ -256,8 +274,13 @@ class _SteerService:
         logger.debug("steer >>> %s (timeout=%s)", _hex_bytes(frame), timeout)
 
         # Polling commands (GET_STATE) don't retry — they're heartbeats.
+        # [M4 2026-06-06] Key this off the GET_STATE opcode, not the timeout
+        # value: GET_STATE no longer carries the TIMEOUT_MAX sentinel (it now
+        # uses TIMEOUT_SHORT), so the old `timeout >= TIMEOUT_MAX` test would
+        # have wrongly enabled retries on the heartbeat. The heartbeat stays
+        # single-shot; back-off is handled by the caller's miss counter.
         retries_left = (
-            0 if timeout >= TIMEOUT_MAX else TRANSMIT_RETRY_COUNT
+            0 if cmd == BOX_CMD_GET_STATE else TRANSMIT_RETRY_COUNT
         )
 
         while True:
@@ -359,6 +382,11 @@ class SteerWrapper:
         self.max_timeouts_before_disconnect = config.getint(
             "max_timeouts_before_disconnect", 5, minval=1
         )
+        # [M4] After this many CONSECUTIVE heartbeat misses, stop polling a
+        # wedged/absent bus: log one warning and disable the heartbeat.
+        self.heartbeat_max_misses = config.getint(
+            "heartbeat_max_misses", DEFAULT_HEARTBEAT_MAX_MISSES, minval=1
+        )
 
         self.state = _SteerState()
         self.service = _SteerService(config, self.state)
@@ -388,29 +416,65 @@ class SteerWrapper:
     # --- klippy:ready / heartbeat -------------------------------------
 
     def _on_ready(self):
+        self._arm_heartbeat()
+
+    def _arm_heartbeat(self):
+        """[M4] (Re)start the heartbeat callback if it is not already running.
+
+        Idempotent: enabling an already-enabled heartbeat is a no-op (the
+        existing _heartbeat_loop is still scheduled). When the heartbeat was
+        previously disabled by the consecutive-miss back-off, this re-enables
+        it and registers a fresh callback so a recovered bus resumes polling.
+        """
+        if self.state.enabled:
+            return
         self.service.enable_heartbeat()
         self.reactor.register_callback(self._heartbeat_loop)
 
     def _heartbeat_loop(self, eventtime):
         """Reactor callback: poll steer state every heartbeat_interval seconds.
 
-        Marks steer as disconnected after `max_timeouts_before_disconnect`
-        consecutive timeouts.
+        [M4 2026-06-06 gitStoneLabs] Heartbeat hang fix.
+
+        Each GET_STATE poll now uses a short (2 s) transport timeout instead of
+        the old 3600 s one, so a wedged or absent bus can no longer park this
+        greenlet for up to an hour. We count CONSECUTIVE misses and, after
+        `heartbeat_max_misses` (default 3), stop hammering the bus: we log one
+        warning, mark steer disconnected, disable the heartbeat, and return
+        reactor.NEVER so this callback is not rescheduled. The heartbeat is
+        re-armed (via `_on_ready` / `enable_heartbeat`) the next time a steer
+        command is issued and succeeds, so a transient bus stall self-heals.
+
+        Revert: restore the previous unbounded loop and set
+        CMD_TIMEOUTS["GET_STATE"] back to TIMEOUT_MAX.
         """
-        timeouts_remaining = self.max_timeouts_before_disconnect
+        consecutive_misses = 0
 
         while True:
             if self.printer.is_shutdown():
                 return self.reactor.NEVER
+            if not self.state.enabled:
+                # Heartbeat was disabled (e.g. by a prior back-off). Stop the
+                # callback rather than spinning the reactor.
+                return self.reactor.NEVER
 
             response = self.service.get_state(self.default_addr)
             if response is None:
-                timeouts_remaining -= 1
-                if timeouts_remaining <= 0:
+                consecutive_misses += 1
+                if consecutive_misses >= self.heartbeat_max_misses:
+                    # Back off: one warning, mark disconnected, stop polling.
                     self.service._handle_timeout(self.default_addr)
-                    timeouts_remaining = self.max_timeouts_before_disconnect
+                    logger.warning(
+                        "steer: %d consecutive heartbeat misses on a wedged or "
+                        "absent bus (addr=0x%02x) — disabling heartbeat to stop "
+                        "hammering the bus. Re-arms on the next successful steer "
+                        "command.",
+                        consecutive_misses, self.default_addr,
+                    )
+                    self.service.disable_heartbeat()
+                    return self.reactor.NEVER
             else:
-                timeouts_remaining = self.max_timeouts_before_disconnect
+                consecutive_misses = 0
                 if not self.state.connected:
                     self.state.connected = True
                     logger.info(
@@ -436,6 +500,9 @@ class SteerWrapper:
             gcmd.respond_info("Steer not connected (heartbeat hasn't seen it)")
             # Fall through anyway — explicit user request should attempt it
         ok = self.service.create_connect(addr)
+        if ok:
+            # [M4] Bus is alive again — re-arm the heartbeat if it backed off.
+            self._arm_heartbeat()
         gcmd.respond_info(
             "STEER_CREATE_CONNECT addr=0x%02x -> %s" % (addr, "OK" if ok else "FAIL")
         )
@@ -446,6 +513,9 @@ class SteerWrapper:
         if result is None:
             gcmd.respond_info("STEER_GET_STATE addr=0x%02x -> TIMEOUT" % addr)
         else:
+            if result:
+                # [M4] Bus answered — re-arm the heartbeat if it backed off.
+                self._arm_heartbeat()
             gcmd.respond_info(
                 "STEER_GET_STATE addr=0x%02x -> %s" % (addr, "OK" if result else "FAIL")
             )
