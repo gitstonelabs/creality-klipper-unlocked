@@ -155,6 +155,15 @@ BOX_GCODES = [
     "BOX_ERROR_CLEAR", "BOX_ERROR_RESUME_PROCESS", "BOX_POWER_LOSS_RESTORE",
     "BOX_UPDATE_SAME_MATERIAL_LIST", "BOX_MODIFY_TN", "BOX_MODIFY_TN_DATA", "BOX_MODIFY_TN_INNER_DATA",
     "BOX_SHOW_TNN_INNER_DATA", "BOX_TNN_RETRY_PROCESS", "BOX_TEST_MAKE_ERROR",
+    # contract-diff #2 fix (2026-06-06): lifecycle / choreography tokens the stock CFS macros
+    # call MID-JOB. These were absent from the list, so a print-time `BOX_START_PRINT` etc.
+    # raised "Unknown command" and ABORTED the print (worse than a load error). Registered here
+    # as logged no-op stubs (via _make_stub) -- surface parity only; the cut->retract->extrude->
+    # flush->clean choreography is still SCOPED FUTURE WORK (creality_cfs.py is the real path).
+    # BOX_SET_TEMP is intentionally NOT re-listed: it is already registered above (line ~152);
+    # re-adding it would make gcode.register_command raise "already registered".
+    "BOX_START_PRINT", "BOX_END_PRINT", "BOX_END", "BOX_SEND_DATA", "BOX_CUT_STATE",
+    "BOX_TN_EXTRUDE", "BOX_NOZZLE_CLEAN", "BOX_BLOW",
 ]
 
 
@@ -199,8 +208,23 @@ class MultiColorMeterialBoxWrapper:
             handler = explicit.get(name, self._make_stub(name))
             self.gcode.register_command(name, handler, desc="box(open): " + name)
 
+        # contract-diff #2 fix (2026-06-06): the stock .so registers BARE aliases (no BOX_
+        # prefix) ALONGSIDE the BOX_-prefixed tokens. Some stock macros call the bare form
+        # (e.g. `SET_BOX_MODE MODE=1`); without these, that line raises "Unknown command"
+        # MID-JOB and aborts the print. Each bare alias points at the SAME handler as its
+        # prefixed form: the live handlers for SET_BOX_MODE/GET_VERSION_SN, the no-op stub
+        # for CUT_POS_DETECT (whose prefixed form BOX_CUT_POS_DETECT is itself a stub here).
+        bare_aliases = {
+            "SET_BOX_MODE": self.cmd_BOX_SET_BOX_MODE,
+            "GET_VERSION_SN": self.cmd_BOX_GET_VERSION_SN,
+            "CUT_POS_DETECT": self._make_stub("CUT_POS_DETECT"),
+        }
+        for name, handler in bare_aliases.items():
+            self.gcode.register_command(name, handler, desc="box(open): " + name)
+
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        logging.info("box(open): loaded, bus=%s, %d BOX_* commands registered", bus_name, len(BOX_GCODES))
+        logging.info("box(open): loaded, bus=%s, %d BOX_* commands + %d bare aliases registered",
+                     bus_name, len(BOX_GCODES), len(bare_aliases))
 
     # ---- lifecycle ----
     def _handle_ready(self):

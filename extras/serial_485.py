@@ -31,6 +31,26 @@
 #   2. register_response()/add_send_data() exact semantics (only cmd_send_data_with_response is
 #      fully confirmed via auto_addr). Refine once motor_control/box usage is wired in.
 #
+# CHANGELOG (2026-06-06, cre-klipper-bug-hunter, from confirmed cython-api contract):
+#   FIX #2  Response correlation now keys on the (addr, cmd) 2-tuple, not function_code, and
+#           the in-flight waiter only accepts a frame matching the (addr, cmd) it sent. The
+#           old "first frame wins" path let a reply from the WRONG device on the shared
+#           half-duplex /dev/ttyS5 satisfy the wrong waiter. Matches the binary's
+#           (notifications_addr, notifications_cmd) key. (Serialhdl_485._dispatch /
+#           send_with_response; register_response gained an additive `address` filter.)
+#   FIX #3  Added klippy:shutdown + klippy:firmware_restart handlers that quiesce the bus
+#           (Serialhdl_485.quiesce): sets a shutdown flag so no new traffic starts against a
+#           tearing-down reactor, and aborts any pending completion so a parked waiter wakes
+#           instead of hanging. Handlers never raise.
+#   FIX #1  cmd_send_data_with_response signature INVESTIGATED and intentionally PRESERVED:
+#           all real callers (auto_addr_wrapper:434, box:81, motor_control_wrapper:279/499)
+#           bind to (data_send, timeout, retry), not the binary's (cmd, notifications,
+#           timeout). Divergence documented at the method, not changed. Public API unchanged.
+#   M3      Replaced the bus_busy TOCTOU spin-bool with Klipper's greenlet-aware
+#           reactor.mutex() (Serialhdl_485.bus_lock) for half-duplex mutual exclusion.
+#           Internal only; no public API change.
+#   To revert: restore serial_485_wrapper.py.20260606-225252.bak beside this file.
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
 # gitStoneLabs
 
@@ -75,8 +95,17 @@ class Serialhdl_485:
         self.fd_handle = None
         self.rx_buf = bytearray()
         self.pending = None                     # reactor completion awaiting a response frame
-        self.response_cbs = []                  # [(func_code or None, callback)]
-        self.bus_busy = False                   # half-duplex guard (see send_with_response)
+        # (addr, cmd) the in-flight waiter expects, so a frame from the WRONG device on the
+        # shared half-duplex bus cannot satisfy it. Mirrors the binary's response-match key
+        # (notifications_addr, notifications_cmd); see _dispatch / send_with_response.
+        self.pending_match = None               # (addr, cmd) or None
+        self.response_cbs = []                  # [((addr or None, func or None), callback)]
+        # M3: half-duplex mutual exclusion. Replaced the old `bus_busy` TOCTOU spin-bool with
+        # Klipper's greenlet-aware reactor.mutex(): a real FIFO lock that yields the greenlet
+        # while waiting instead of a check-then-set bool two greenlets could both pass.
+        # Purely internal to this handler; no public API change.
+        self.bus_lock = self.reactor.mutex()
+        self.shutdown = False                   # set by Serial_485_Wrapper._shutdown (quiesce)
 
     # ---- lifecycle ----
     def connect(self):
@@ -97,6 +126,21 @@ class Serialhdl_485:
             except OSError:
                 pass
             self.fd = None
+
+    def quiesce(self):
+        # FIX #3: stop the bus cleanly on klippy:shutdown / firmware_restart. Sets the
+        # shutdown flag so send_with_response refuses to start new traffic or spin
+        # reactor.pause, and wakes any greenlet parked in comp.wait by completing the
+        # pending completion with None (so it returns rather than hanging on the dead bus).
+        # Called from within a shutting-down reactor: must not raise.
+        self.shutdown = True
+        comp, self.pending = self.pending, None
+        self.pending_match = None
+        if comp is not None and not comp.test():
+            try:
+                comp.complete(None)
+            except Exception:
+                logging.exception("serial_485: error aborting pending on quiesce")
 
     def _config_tty(self, fd):
         a = termios.tcgetattr(fd)   # [iflag, oflag, cflag, lflag, ispeed, ospeed, cc]
@@ -157,13 +201,28 @@ class Serialhdl_485:
         if len(frame) >= 4 and crc8(frame[2:-1]) != frame[-1]:
             logging.warning("Serialhdl_485: bad CRC, frame=%s", frame.hex())
             # deliver anyway; flag mismatches for tuning rather than silently dropping
+        addr = frame[1] if len(frame) >= 2 else None     # device address (echoed by the slave)
+        func = frame[4] if len(frame) >= 5 else None      # command / function code echo
+        # FIX #2 (response correlation): a waiter only accepts the frame whose (addr, cmd)
+        # matches what it sent. On the shared half-duplex /dev/ttyS5 (motors 0x81-0x84,
+        # CFS 0x01-0x04, steer 0x41) the old "first frame wins" path let a frame from the
+        # WRONG device satisfy the wrong waiter. The binary keys on the
+        # (notifications_addr, notifications_cmd) 2-tuple for exactly this reason.
         if self.pending is not None and not self.pending.test():
-            comp, self.pending = self.pending, None
-            comp.complete(frame)
-            return
-        func = frame[4] if len(frame) >= 5 else None
-        for want_func, cb in self.response_cbs:
-            if want_func is None or want_func == func:
+            want_addr, want_cmd = self.pending_match or (None, None)
+            addr_ok = want_addr is None or want_addr == addr
+            cmd_ok = want_cmd is None or want_cmd == func
+            if addr_ok and cmd_ok:
+                comp, self.pending = self.pending, None
+                self.pending_match = None
+                comp.complete(frame)
+                return
+            # Not ours: do NOT consume the waiter's completion. Fall through so a registered
+            # response callback can still see it; otherwise it is dropped (correct on a
+            # multi-drop bus where another device's reply must not unblock this waiter).
+        for (want_addr, want_func), cb in self.response_cbs:
+            if (want_addr is None or want_addr == addr) and \
+               (want_func is None or want_func == func):
                 try:
                     cb(frame, eventtime)
                 except Exception:
@@ -185,31 +244,43 @@ class Serialhdl_485:
             logging.exception("serial_485: write error")
 
     def send_with_response(self, data_send, timeout, retry):
+        if self.shutdown:
+            # FIX #3: do not start new bus traffic (or spin reactor.pause) once Klipper is
+            # tearing the bus down.
+            return None
         timeout = timeout or TIMEOUT_MAX
         tries = 3 if retry else 1
-        # Half-duplex bus: only one transaction in flight. Callers come from the (serial)
-        # gcode/ready flow, so a soft guard is enough; pause-yield if one is already running.
-        guard_deadline = self.reactor.monotonic() + 5.0
-        while self.bus_busy and self.reactor.monotonic() < guard_deadline:
-            self.reactor.pause(self.reactor.monotonic() + 0.001)
-        self.bus_busy = True
-        try:
+        # FIX #2: the response-match key for THIS request. data_send is
+        # [addr, len, status, func, *data] (no head/crc), so the device address is byte 0 and
+        # the command/func is byte 3. The slave echoes addr in frame[1] and func in frame[4];
+        # _dispatch will only complete this waiter on a frame matching (addr, cmd).
+        ds = bytes(data_send)
+        match = (ds[0] if len(ds) >= 1 else None,
+                 ds[3] if len(ds) >= 4 else None)
+        # M3: half-duplex mutual exclusion via the greenlet-aware reactor.mutex(). Only one
+        # transaction holds the bus at a time; a second greenlet (e.g. a steer heartbeat and
+        # a CFS gcode) parks in the lock and is woken FIFO when the first releases, instead of
+        # both racing past a TOCTOU bool and clobbering self.pending.
+        with self.bus_lock:
+            if self.shutdown:
+                return None
             for n in range(tries):
                 comp = self.reactor.completion()
                 self.pending = comp
+                self.pending_match = match
                 self.send(data_send)
                 res = comp.wait(self.reactor.monotonic() + timeout, None)
-                if res is not None:
-                    self.pending = None
-                    return res
                 self.pending = None
+                self.pending_match = None
+                if res is not None:
+                    return res
+                if self.shutdown:
+                    return None
                 if n + 1 < tries:
                     logging.info("serial_485: no response, retries=%d cmd=%s",
-                                 n + 1, bytes(data_send).hex())
-            logging.info("serial_485: cmd[%s] get response or timeout", bytes(data_send).hex())
+                                 n + 1, ds.hex())
+            logging.info("serial_485: cmd[%s] get response or timeout", ds.hex())
             return None
-        finally:
-            self.bus_busy = False
 
 
 class Serial_485_Wrapper:
@@ -229,6 +300,12 @@ class Serial_485_Wrapper:
         self.hdl = Serialhdl_485(self.printer, port, baud_const, rts_on_send)
         self.printer.register_event_handler("klippy:connect", self._connect)
         self.printer.register_event_handler("klippy:disconnect", self._disconnect)
+        # FIX #3: quiesce the RS485 bus on shutdown / firmware_restart so the port stops
+        # spinning reactor.pause against a tearing-down reactor and aborts any in-flight
+        # request (mirrors the binary's _shutdown / _firmware_restart handlers).
+        self.printer.register_event_handler("klippy:shutdown", self._shutdown)
+        self.printer.register_event_handler("klippy:firmware_restart",
+                                            self._firmware_restart)
 
     def _connect(self):
         self.hdl.connect()
@@ -236,20 +313,56 @@ class Serial_485_Wrapper:
     def _disconnect(self):
         self.hdl.disconnect()
 
+    def _shutdown(self):
+        # Klipper calls shutdown handlers while already shutting down: this must NEVER raise.
+        try:
+            self.hdl.quiesce()
+        except Exception:
+            logging.exception("serial_485: error during shutdown quiesce")
+
+    def _firmware_restart(self):
+        # On FIRMWARE_RESTART, abort in-flight traffic and re-arm the bus so the next
+        # connect starts clean. Must not raise.
+        try:
+            self.hdl.quiesce()
+            self.hdl.shutdown = False
+        except Exception:
+            logging.exception("serial_485: error during firmware_restart quiesce")
+
     # ---- public API (the surface used by auto_addr / motor_control / box) ----
     def cmd_send_data_with_response(self, data_send, timeout=TIMEOUT_MAX, retry=False):
         """Send [addr,len,status,func,*data] (no head/crc); return the whole response
-        frame ([head..crc]) or None on timeout."""
+        frame ([head..crc]) or None on timeout.
+
+        FIX #1 (INVESTIGATED, signature intentionally PRESERVED): the confirmed binary
+        contract is cmd_send_data_with_response(self, cmd, notifications, timeout), where the
+        2nd positional is the (addr, cmd) response-match key. This port instead takes
+        (data_send, timeout, retry). Every REAL caller binds to the port's shape, verified:
+          - auto_addr_wrapper.py:434  cmd_send_data_with_response(data_send, timeout, False)
+          - box.py:81                 cmd_send_data_with_response(payload, timeout)
+          - motor_control_wrapper.py:279/499  cmd_send_data_with_response(payload, timeout, retry)
+        None pass a separate `notifications` argument; they fold addr+cmd into byte 0/3 of
+        the payload itself. Changing the signature to the binary's would BREAK all three.
+        The (addr, cmd) correlation the binary's `notifications` arg provided is instead
+        recovered inside send_with_response from the payload (see FIX #2). So the divergence
+        from the binary is documented here, NOT reconciled, per the caller evidence."""
         return self.hdl.send_with_response(data_send, timeout, retry)
 
     def cmd_485_send_data(self, data_send):
         """Fire-and-forget send (no response awaited)."""
         self.hdl.send(data_send)
 
-    def register_response(self, callback, function_code=None):
-        """Register a handler for unsolicited frames (optionally filtered by function_code).
-        callback(frame, eventtime). NOTE: exact stock semantics unverified."""
-        self.hdl.response_cbs.append((function_code, callback))
+    def register_response(self, callback, function_code=None, address=None):
+        """Register a handler for unsolicited frames, optionally filtered by function_code
+        and/or device address. callback(frame, eventtime).
+
+        Public signature is preserved: callers bind to (callback, function_code=None). The
+        optional `address` kwarg is additive (default None = any address) so a handler can
+        now also key on the responding device's address, matching the binary's
+        (notifications_addr, notifications_cmd) correlation. NOTE: no live caller uses this
+        path yet (auto_addr/box/motor_control use cmd_send_data_with_response); semantics
+        beyond the (addr, func) filter remain unverified against the stock binary."""
+        self.hdl.response_cbs.append(((address, function_code), callback))
 
     # --- periodic/background send queue (used by online-check polling) ---
     # TODO: confirm stock signature/semantics against box + online-check usage. Not required

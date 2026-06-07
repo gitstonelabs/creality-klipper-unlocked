@@ -42,12 +42,20 @@
 # `creality_cfs.py`, using the protocol below.
 #
 # Protocol (frame format on RS-485):
-#   byte 0: HEAD             — frame sync byte (handled by serial_485 module)
+#   byte 0: HEAD             — frame sync byte
 #   byte 1: ADDR             — target address (steer default = 0x41)
 #   byte 2: LEN              — payload length
 #   byte 3: STATE            — status code (we send 0xFF as "request")
 #   byte 4: CMD              — command opcode
 #   byte 5..: DATA           — variable payload
+#
+# NOTE on framing: serial_485 owns the HEAD sync byte and the trailing CRC8
+# on TRANSMIT (we hand it the head-less, crc-less payload starting at ADDR).
+# On RECEIVE, serial_485._dispatch returns the WHOLE frame INCLUDING the HEAD
+# byte: [HEAD, ADDR, LEN, STATE, CMD, *DATA, CRC]. The *_POS offsets below
+# therefore index that HEAD-inclusive received frame (HEAD=0, ADDR=1, LEN=2,
+# STATE=3...) — STATE_POS=3 is correct as-is. Do NOT "fix" the offsets by
+# subtracting one for a stripped HEAD; the HEAD is present in the response.
 #
 # Commands:
 #   0x01 CREATE_CONNECT     — initial handshake to bring the steer online
@@ -91,7 +99,10 @@ logger = logging.getLogger(__name__)
 # Protocol constants
 # ---------------------------------------------------------------------------
 
-# Frame field offsets (after the HEAD byte that serial_485 handles).
+# Frame field offsets into the HEAD-INCLUSIVE frame that serial_485 returns on
+# receive (NOT a HEAD-stripped frame). serial_485._dispatch delivers the whole
+# frame [HEAD, ADDR, LEN, STATE, CMD, *DATA, CRC], so HEAD is at index 0 and the
+# STATE byte we read is at index 3. STATE_POS=3 is correct against that frame.
 HEAD_POS = 0
 ADDR_POS = 1
 LEN_POS = 2
@@ -541,9 +552,18 @@ class SteerWrapper:
     # --- public status API --------------------------------------------
 
     def get_status(self, eventtime=None):
+        # [2026-06-06 gitStoneLabs] Contract-fidelity fix: the closed-source
+        # steer_wrapper returned exactly {'state': connected, 'enable': enable}
+        # (confirmed in steer_wrapper.cython-api.md §4/§2.3). A Moonraker panel
+        # or macro reading `printer.steer.state` / `.enable` breaks if those
+        # keys are absent. Restore the original keys and KEEP the descriptive
+        # ones as extras so both old and new consumers work.
+        # Revert: drop the 'state'/'enable' entries to return only the new keys.
         return {
-            "connected": self.state.connected,
-            "enabled": self.state.enabled,
+            "state": self.state.connected,       # contract key (binary-faithful)
+            "enable": self.state.enabled,        # contract key (binary-faithful)
+            "connected": self.state.connected,   # extra: descriptive alias
+            "enabled": self.state.enabled,       # extra: descriptive alias
             "default_addr": self.default_addr,
             "heartbeat_interval": self.heartbeat_interval,
         }
