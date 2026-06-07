@@ -21,7 +21,7 @@
 #     normal" for the UI.
 # => X stays a managed closed-loop servo, Y runs on the S42C, the printer boots AND homes.
 #
-# *** Status: PROTOCOL DECODED (see the decoded motor-protocol notes). ***
+# *** Status: PROTOCOL DECODED (see captures/motor-re/MOTOR_PROTOCOL_DECODED.md). ***
 # The FOC param engine is fully decoded from a live X motor_init (klippy.log verbose logging) +
 # auto_addr_wrapper.py source: func 0x0E read-addr, 0x0C block-read, 0x06 param read/write/apply
 # (sub 0x02/0x01/0x03), float32-LE values. read_param/write_param/apply_params implement it. The
@@ -124,7 +124,7 @@ def decode_fault(block):
         out.append('unknown protection fault (no bit matched the assumed map)')
     return out
 
-# --- function codes (DECODED 2026-06 from live X handshake; the motor capture work) ---
+# --- function codes (DECODED 2026-06 from live X handshake; captures/motor-re/) ---
 FUNC_READ_ADDR  = 0x0E     # data [0x02] -> response data byte = the motor's address   (CONFIRMED)
 FUNC_BLOCK_READ = 0x0C     # data [block_id] -> 8-byte ID/info block                   (CONFIRMED)
 FUNC_PARAM      = 0x06     # FOC param engine; first data byte = sub-command (below)   (CONFIRMED)
@@ -140,7 +140,7 @@ FUNC_VERSION  = 0x0F        # MOTOR_VERSION: req [0x00] -> 12-byte version struc
 FUNC_FLASH    = None        # MOTOR_FLASH_PARAM (persist to motor NVM)
 
 # func 0x06 param index -> name (axis-agnostic; cfg prefixes x_/y_). VALIDATED 2026-06 by ordered-
-# pairing motor_control.cfg against the capture sweep (the parameter-mapping tooling; the motor capture work).
+# pairing motor_control.cfg against the capture sweep (re-tools/build_param_map.py; captures/motor-re/).
 PARAM_MAP = {
     0x0c: 'param_stall_mode', 0x0d: 'param_stall_cur_A', 0x0e: 'param_stall_pos_err_rad',
     0x14: 'param_ud_cal_set', 0x15: 'param_motion_dir',
@@ -194,10 +194,29 @@ class Motor_Control:
         self.retries = config.getint('retries', 4)
         self.push = config.getint('push', 0)   # 1 = re-push FOC params from cfg at ready (else keep flashed)
         self.is_ready = False               # homing_override checks this before allowing G28
+        self._ready_io_started = False      # idempotency: _handle_ready AND toolhead's set_motor_pin both trigger _do_ready_io
         self._serial = None
         self.present = []                   # motors that actually answered RS485
         self._faults = {}                   # name -> [decoded fault strings]; for get_status
         self.motors = self._parse_motor_config(config)
+
+        # check_unused_options safety (RUN-4 metal-test fix, key342): the stock
+        # motor_control_wrapper.so consumed EVERY option in [motor_control]. Our explicit
+        # parse reads switch/retries/push, and _collect_foc_params reads the <axis>_* FOC
+        # params of the CONFIGURED motors only -- so cut_pos_offset, motor_<axis>_stall/dir/
+        # step, and the entire y_* FOC block (Y is not a live servo here) stay untouched, and
+        # Klipper's configfile.check_unused_options rejects the first one. Consume every
+        # remaining option so a valid stock option is never rejected; the values are stashed
+        # for the motion/cut port to consume for real. Revert: delete this block.
+        self._cfg_all = {}
+        try:
+            for opt in config.get_prefix_options(''):
+                try:
+                    self._cfg_all[opt] = config.get(opt)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         # Register every MOTOR_* command the stock macros / UI may call, so none ever throws
         # "Unknown command" mid-homing. Explicit handlers where we have them; logged no-ops
@@ -224,15 +243,15 @@ class Motor_Control:
                     'MOTOR_CANCEL_PRINT',
                     # confirmed safety/abort + raw-frame tokens (WRONG-3 fix)
                     'ZDOWN_FORCE_STOP', 'TRANSPARENT_SEND']
+        self._skipped_cmds = []
         for c in all_cmds:
-            if c in explicit:
-                self.gcode.register_command(c, explicit[c], desc="motor_control: " + c)
-            else:
-                self.gcode.register_command(c, self._make_noop(c), desc="motor_control: " + c)
+            handler = explicit[c] if c in explicit else self._make_noop(c)
+            self._register(c, handler)
 
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
-        logging.info("motor_control(open): %d configured motor(s): %s",
-                     len(self.motors), [m['name'] for m in self.motors])
+        logging.info("motor_control(open): %d configured motor(s): %s; %d cmd(s) skipped (macro/module owns)%s",
+                     len(self.motors), [m['name'] for m in self.motors], len(self._skipped_cmds),
+                     (": " + ", ".join(self._skipped_cmds)) if self._skipped_cmds else "")
 
     # ---- config parse ----
     def _parse_motor_config(self, config):
@@ -353,7 +372,28 @@ class Motor_Control:
         # _do_ready_io body back here.
         self.reactor.register_callback(self._do_ready_io)
 
+    def set_motor_pin(self, *args):
+        # Patched-core contract (RUN-3 metal-test fix, 2026-06-07): Creality's stock
+        # toolhead.py registers motor_control.set_motor_pin as its OWN klippy:ready
+        # handler (toolhead.py:304), separate from our self-registered _handle_ready.
+        # Without this method the patched toolhead raises AttributeError at connect and
+        # klippy never reaches ready. The stock .so's set_motor_pin does the at-ready
+        # per-motor RS485 handshake + pin-mode setup (set_motor_pin_normal/_dir) and
+        # HARD-FAULTS klippy (key798 "Motor connection failed") if a servo stays silent
+        # after `retries`. We instead route to the SAME deferred, fault-TOLERANT probe as
+        # _handle_ready (so a dead Y does not key798), made idempotent so the two ready
+        # entry points run the probe once. The full set_motor_pin_normal/_dir pin-mode
+        # push is scoped future work (needs the FOC pin-map capture); it is not required
+        # to reach ready or for non-motion use. Revert: delete this method (klippy will
+        # then AttributeError on the patched toolhead -- the RUN-3 failure this fixes).
+        self.reactor.register_callback(self._do_ready_io)
+
     def _do_ready_io(self, eventtime):
+        # Idempotent: triggered by BOTH our self-registered _handle_ready AND the patched
+        # stock toolhead's set_motor_pin klippy:ready handler -- run the probe once.
+        if self._ready_io_started:
+            return self.reactor.NEVER
+        self._ready_io_started = True
         # Runs in a later reactor dispatch (pause allowed). Probe each configured motor;
         # tolerate a silent one (it runs as STEP/DIR, e.g. the S42C on Y).
         self.present = []
@@ -515,6 +555,23 @@ class Motor_Control:
             'configured': [m['name'] for m in self.motors],
             'faults': getattr(self, '_faults', {}),
         }
+
+    def _register(self, name, handler):
+        # Defensive registration -- mirrors gcode.py's own collision check.
+        # Some tokens in all_cmds are also defined as [gcode_macro]s that load
+        # BEFORE [motor_control] (e.g. MOTOR_CANCEL_PRINT in gcode_macro.cfg, which
+        # printer.cfg includes before motor_control.cfg). A bare register_command
+        # on a name a macro already owns aborts klippy at load ("key57 ... already
+        # registered" -- confirmed on the live Hi 2026-06-07). Skip-if-present: the
+        # macro carries the real g-code, our no-op stub yields. Same fix box.py
+        # uses, validated on hardware. Revert: restore the bare
+        # self.gcode.register_command(name, handler, desc="motor_control: " + name).
+        ready = getattr(self.gcode, "ready_gcode_handlers", None)
+        if ready is not None and name in ready:
+            logging.info("motor_control(open): %s already registered (a macro/module owns it) -- skip", name)
+            self._skipped_cmds.append(name)
+            return
+        self.gcode.register_command(name, handler, desc="motor_control: " + name)
 
     def _make_noop(self, name):
         def _noop(gcmd):

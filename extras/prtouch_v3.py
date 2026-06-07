@@ -315,6 +315,13 @@ class PRTouchEndstopWrapper:
         self.pheaters = None
         self.heater_hot = None
         self.last_z_result = 0.
+        # contact-Z decomposition (filled by _calc_contact_z per touch; the stock's
+        # reported step_bst_indx / bst_pose / bst_zoft / tri_pose terms)
+        self.val_out_index = None
+        self.step_bst_indx = None
+        self.bst_pose = 0.
+        self.bst_zoft = 0.
+        self.tri_pose = 0.
         self.last_query = False
         self.probed_matrix = []
         self._next_home_nonaccurate = False
@@ -555,13 +562,30 @@ class PRTouchEndstopWrapper:
         # The move halted at contact; pull the buffered waveforms and refine Z.
         # NOTE: the buffer read is async (read_prtouch_* -> resault_* handlers);
         # confirm the read/flush timing and the tick->time reference on hardware.
+        #
+        # GAP 4 SAFETY FIX (2026-06-07): on a REAL probe a decode/buffer failure
+        # must ABORT, not log-and-continue. homing.py branches on res>0 as success,
+        # so silently returning the un-refined endstop Z here would feed bed_mesh /
+        # PrinterProbe the coarse trigger Z (the contact refinement is the whole
+        # point of this module) and could drive the nozzle into the bed on the next
+        # move. The stock raises on the analogous failure (v1 _cal_min_z key502).
+        # If the endstop itself reported no-trigger / error (res <= 0), let homing
+        # handle res as-is and do NOT attempt a buffer decode.
+        if res <= 0.:
+            return res
         try:
             self._read_buffers()
             z = self._calc_z_from_buffers()
-            if z is not None:
-                self.last_z_result = z
         except Exception as e:
-            self.print_msg("home_wait", "buffer read / calc_z failed: %s" % e)
+            raise self.printer.command_error(
+                "prtouch_v3: contact buffer decode failed during probe (%s); "
+                "aborting to avoid driving the nozzle into the bed on an "
+                "un-refined Z." % e)
+        if z is None:
+            raise self.printer.command_error(
+                "prtouch_v3: contact solver returned no Z (short/empty buffer) "
+                "during probe; aborting.")
+        self.last_z_result = z
         return res
 
     def query_endstop(self, print_time):
@@ -612,8 +636,25 @@ class PRTouchEndstopWrapper:
         self.start_step_cmd.send([self.step_oid, step_tick])
 
     def _disarm_sampling(self):
+        # STUCK-LATCH FIX (2026-06-07, RUN 7 Stage A): stop_prtouch_pres's sta_swap
+        # byte WRITES the firmware contact/swap pin (nozzle_mcu:PA15 -> main PC7 ->
+        # the Z/X endstop), it is NOT a "stop flavour" flag. Ground truth = the stock
+        # probe capture (captures/prtouch-re/cmd_capture_stock_probe.log): the stock
+        # sends sta_swap=1 on EVERY post-touch / disarm stop (86x), and sta_swap=0
+        # exactly ONCE -- only as the first half of the per-touch buffer-reset toggle
+        # in _arm_sampling (0 then 1). So sta_swap=1 is the value that DE-ASSERTS the
+        # latched contact pin; sta_swap=0 leaves it asserted.
+        #   The prior disarm sent sta_swap=0, which is precisely the value that does
+        # NOT clear PA15. Once the firmware latched contact on a hand-press, PC7 stayed
+        # high and QUERY_ENDSTOPS read TRIGGERED forever, even after PRTOUCH_DISARM --
+        # the exact RUN 7 Stage A failure. Sending sta_swap=1 here de-asserts the swap
+        # pin so the endstop returns to open on release and on disarm.
+        # NOTE: this is HARDWARE-PENDING -- confirmed against the wire capture and the
+        # RE'd stock host source, but clear-on-release is only proven by re-running
+        # RUN 7 Stage A (zero motion). The de-assert path is reachable from both
+        # PRTOUCH_DISARM and multi_probe_end.
         try:
-            self.stop_pres_cmd.send([self.pres_oid, 0])
+            self.stop_pres_cmd.send([self.pres_oid, 1])
             self.stop_step_cmd.send([self.step_oid])
         except Exception:
             pass
@@ -825,12 +866,40 @@ class PRTouchEndstopWrapper:
 
     def _cal_signal(self, pres_raw):
         """The de-trend input ('cal' waveform): de-spike, high-pass at the v3 sample
-        rate (acq_hz), then low-pass. Matches the stock PRES_DATA_CH0_CAL_WAVE in the
-        contact region (the start differs because the stock pre-warms its baseline)."""
+        rate (acq_hz), then low-pass, then NEGATE to match the stock CAL convention.
+
+        SIGN FIX (2026-06-07, offline-validated against stock_g28_groundtruth):
+        the F018 strain-gauge SRC baseline is a large NEGATIVE DC (~-575900) and bed
+        contact drives it FURTHER negative (down to ~-594000). The high-pass preserves
+        that negative-going sign, so the de-trend's argmin was dragged onto the
+        terminal nozzle-slam samples (index 63) instead of the contact inflection.
+        The stock PRES_DATA_CH0_CAL_WAVE represents contact as a POSITIVE deflection
+        (its terminal samples are +1699..+18477, the magnitude of the pressure rise),
+        so its de-trend correctly lands on the inflection (best_indx=59). Negating the
+        filtered signal here reproduces the stock CAL sign and recovers best_indx=59 /
+        step_bst_indx=55 / bst_zoft=0.016 on BOTH ground-truth touches (the previous
+        un-negated output recovered 63/63 and a 0.0 bst_zoft -- WRONG). The contact-Z
+        the module ultimately returns was already robust to this (constant-velocity
+        projection), which is why the 90-touch Z-only check never exposed the sign;
+        but the user-visible best_indx / decomposition were wrong until this fix.
+        """
+        # CAL-CHAIN FIDELITY RESIDUAL (2026-06-07, GAP2b paired-capture run, DEFERRED):
+        # The RAW decode is byte-exact -- _unzip_buf(datas, signed=True) reproduces the
+        # stock .so SRC wave 64/64 samples on both live ground-truth touches (signed=True
+        # is decisive; signed=False = 0/64), and best_indx=59 is recovered. But this
+        # _cal_signal filter chain (_RCTFilter/_RCHFilter/_RCLFilter) does NOT reproduce
+        # the stock PRES_DATA_CH0_CAL_WAVE sample-for-sample (0/64; terminal and mid-band
+        # magnitudes/signs diverge, no acq_hz in 80..1250 matches), so the stock CAL
+        # filter chain is STRUCTURALLY different from this port. It does NOT affect the
+        # probe: _detrend_out_index normalizes to [0,1] before the argmin, so the CAL
+        # scale/shape difference cannot move the contact index (59 recovered regardless).
+        # REVISIT: RE the stock .so exact CAL filter chain for byte-exact CAL fidelity
+        # once the rest of the .so ports are in a more complete state. Cosmetic /
+        # intermediate only, not a functional blocker.
         f = _RCTFilter.ftr_val([float(x) for x in pres_raw])
         f = _RCHFilter(self.hft_hz, self.acq_hz).ftr_val(f)
         f = _RCLFilter(self.lft_k1_cal).ftr_val(f)
-        return f
+        return [-v for v in f]
 
     # FIX #1 (2026-06-06, contract prtouch_v3_wrapper.cython-api.md §2.1/§5 #1):
     # the contract's public calc_z(self, x, y) -> float is a per-XY mesh/twist
@@ -901,9 +970,23 @@ class PRTouchEndstopWrapper:
         si = min(range(len(step_time)),
                  key=lambda k: abs(step_time[k] - best_time))
         z = step_data[si] + step_time[si] * speed
+        # Decompose into the stock's reported terms (mirrors the binary's
+        # PrtouchStep.get_bst_* surface) so callers / logs / the offline gate can
+        # check the user-visible step_bst_indx / bst_pose / bst_zoft, not just Z:
+        #   step_bst_indx = si (the step index at the trigger instant)
+        #   bst_pose      = step_data[si]          (raw indexed Z, mm)
+        #   bst_zoft      = -step_time[si]*speed    (Z travelled during trigger lag)
+        #   tri_pose      = bst_pose - bst_zoft = z (the contact height = Z above)
+        self.step_bst_indx = si
+        self.bst_pose = step_data[si]
+        self.bst_zoft = -step_time[si] * speed
+        self.tri_pose = z
         self.last_z_result = z
-        self.print_msg("_calc_contact_z", "best_indx=%d best_time=%.4f Z=%.4f"
-                       % (bi, best_time, z))
+        self.print_msg(
+            "_calc_contact_z",
+            "best_indx=%d step_bst_indx=%d best_time=%.4f bst_pose=%.4f "
+            "bst_zoft=%.4f Z(tri_pose)=%.4f"
+            % (bi, si, best_time, self.bst_pose, self.bst_zoft, z))
         return z
 
     def probe_outlier_check(self, matrix):
@@ -937,11 +1020,28 @@ class PRTouchEndstopWrapper:
                            "replaced %d outlier point(s)" % n_fixed)
         return out
 
-    def prec_get_zeor_z(self):
+    def prec_get_zeor_z(self, max_try=3):
         # Precise zero-Z against the reference plate behind the bed (the strain-gauge
-        # zero set at the start of leveling). Needs the probe orchestration
-        # (move + start_prtouch_pres/step + calc_z); wired in the validation phase.
-        pass
+        # zero set at the START OF LEVELING, not on the single-G28 / single-probe
+        # critical path -- confirmed: homing only calls home_start/home_wait, never
+        # this). GAP 3 (DEFERRED per brief): the full reference-plate touch primitive
+        # (move to plate XY -> _arm_sampling -> _read_buffers -> _calc_contact_z,
+        # retried up to max_try) is NOT implemented this pass -- the plate XY is a
+        # needs-capture config key and this is off the bring-up path.
+        #
+        # Two fixes ARE applied now:
+        #   - contract signature restored to (self, max_try) per
+        #     prtouch_v3_wrapper.cython-api.md §2.1 (arr 129dcc, [confirmed]); the
+        #     bare (self) raised TypeError on a stock prec_get_zeor_z(3) caller.
+        #   - it now RAISES instead of a silent `pass`, so if a leveling path ever
+        #     reaches it the operator gets a clear error rather than a silent bad
+        #     (un-zeroed) strain-gauge reference that could mis-set Z. It can never
+        #     cause a silent bad-Z.
+        raise self.printer.command_error(
+            "prtouch_v3: prec_get_zeor_z (reference-plate strain-gauge zero) is not "
+            "implemented yet (GAP 3, deferred). It is NOT on the G28 / single-probe "
+            "path; only bed leveling against the reference plate calls it. Plate XY "
+            "is a needs-capture config key. max_try=%s." % (max_try,))
 
     # FIX #2 (2026-06-06, contract prtouch_v3_wrapper.cython-api.md §2.1/§5):
     # restore the binary's public signature unzip_data(self, data, signed) -> list.

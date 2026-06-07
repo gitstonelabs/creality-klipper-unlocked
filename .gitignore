@@ -50,3 +50,4 @@ SLICK1MAX/
 # Klipper build artifacts
 *.so
 *.o
+*.bak*

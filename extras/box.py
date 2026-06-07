@@ -3,15 +3,16 @@
 # = the CFS (Creality Filament System) multi-color material-box manager on the Creality Hi.
 #
 # *** Status: DEPLOYABLE SCAFFOLD ***
-# The CFS box RS485 protocol is ~70% decoded (see the project's CFS protocol notes and the mature
+# The CFS box RS485 protocol is ~70% decoded (see captures/cfs-re/CFS_SO_STATUS.md and the mature
 # repos/creality-cfs-klipper/src/creality_cfs.py). This module provides:
 #   - the RS485 box command layer through the Hi's shared `serial_485` transport (NOT pyserial --
 #     on the Hi the bus is owned by [serial_485 serial485] on /dev/ttyS5),
 #   - the 7 CONFIRMED commands (set_box_mode/get_box_state/set_pre_loading/get_version_sn/
 #     extrude_process/retrude_process/version_info) wired live,
 #   - stubs (logged no-ops) for the ~10 commands whose func codes still need a live CFS capture,
-#   - registration of every BOX_* gcode the stock macros call, so box.cfg loads with no
-#     "unknown command" errors,
+#   - registration of the BOX_* gcode tokens the stock .so owned, so box.cfg loads with no
+#     "unknown command" errors -- and SKIPPING any token a box.cfg [gcode_macro] already owns
+#     (defensive _register, below), so this scaffold never collides with the operator's macros,
 #   - graceful tolerance of a missing/silent CFS (no crash, like the open motor_control).
 # What it does NOT yet do: the full filament-change CHOREOGRAPHY (cut->retract->extrude->flush->
 # clean) -- those BOX_* primitives are registered as stubs; that orchestration is the large port.
@@ -144,10 +145,10 @@ BOX_GCODES = [
     "BOX_GET_FLUSH_LEN", "BOX_GET_FLUSH_VELOCITY_TEST", "BOX_GET_GCODE_USED_TNN",
     "BOX_MEASURING_WHEEL", "BOX_CTRL_CONNECTION_MOTOR_ACTION", "BOX_TIGHTEN_UP_ENABLE",
     "BOX_EXTRUDE_PROCESS", "BOX_EXTRUDE_2_PROCESS", "BOX_RETRUDE_PROCESS", "BOX_EXTRUDE_MATERIAL",
-    "BOX_RETRUDE_MATERIAL", "BOX_RETRUDE_MATERIAL_WITH_TNN", "BOX_RETRUDE_MATERIAL_WITH_TNN1",
+    "BOX_RETRUDE_MATERIAL", "BOX_RETRUDE_MATERIAL_WITH_TNN",  # _WITH_TNN1 is CREATED by box.cfg's rename_existing macro -- never register it here
     "BOX_EXTRUDER_EXTRUDE", "BOX_EXTRUSION_ALL_MATERIALS", "BOX_EXTRUDE_ZLIFT",
     "BOX_CUT_MATERIAL", "BOX_CUT_POS_DETECT", "BOX_CUT_HALL_ZERO", "BOX_CUT_HALL_TEST",
-    "BOX_CHECK_MATERIAL", "BOX_CHECK_MATERIAL_REFILL", "BOX_MATERIAL_FLUSH",
+    "BOX_CHECK_MATERIAL_REFILL", "BOX_MATERIAL_FLUSH",  # BOX_CHECK_MATERIAL is a box.cfg [gcode_macro] -- never register it here
     "BOX_MATERIAL_CHANGE_FLUSH", "BOX_GENERATE_FLUSH_ARRAY", "BOX_SHOW_FLUSH_LIST",
     "BOX_SET_TEMP", "BOX_SAVE_FAN", "BOX_RESTORE_FAN", "BOX_GO_TO_EXTRUDE_POS", "BOX_MOVE_TO_SAFE_POS",
     "BOX_SET_CURRENT_BOX_IDLE_MODE", "BOX_MODE_PRINT_WHEN_NOZZLE_CLEAR", "BOX_ENABLE_CFS_PRINT",
@@ -204,9 +205,10 @@ class MultiColorMeterialBoxWrapper:
             "BOX_EXTRUDE_MATERIAL": self.cmd_BOX_EXTRUDE_PROCESS,
             "BOX_RETRUDE_MATERIAL": self.cmd_BOX_RETRUDE_PROCESS,
         }
+        self._skipped = []
         for name in BOX_GCODES:
             handler = explicit.get(name, self._make_stub(name))
-            self.gcode.register_command(name, handler, desc="box(open): " + name)
+            self._register(name, handler)
 
         # contract-diff #2 fix (2026-06-06): the stock .so registers BARE aliases (no BOX_
         # prefix) ALONGSIDE the BOX_-prefixed tokens. Some stock macros call the bare form
@@ -220,11 +222,13 @@ class MultiColorMeterialBoxWrapper:
             "CUT_POS_DETECT": self._make_stub("CUT_POS_DETECT"),
         }
         for name, handler in bare_aliases.items():
-            self.gcode.register_command(name, handler, desc="box(open): " + name)
+            self._register(name, handler)
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        logging.info("box(open): loaded, bus=%s, %d BOX_* commands + %d bare aliases registered",
-                     bus_name, len(BOX_GCODES), len(bare_aliases))
+        logging.info("box(open): loaded, bus=%s, %d BOX_* + %d bare aliases requested, "
+                     "%d skipped (already owned by a macro/module)%s",
+                     bus_name, len(BOX_GCODES), len(bare_aliases), len(self._skipped),
+                     (": " + ", ".join(self._skipped)) if self._skipped else "")
 
     # ---- lifecycle ----
     def _handle_ready(self):
@@ -291,6 +295,23 @@ class MultiColorMeterialBoxWrapper:
     def cmd_BOX_RETRUDE_PROCESS(self, gcmd):
         a = self._addr(gcmd)
         gcmd.respond_info("BOX_RETRUDE 0x%02x -> %s" % (a, "ack" if self.action.retrude_process(a) else "no-resp"))
+
+    def _register(self, name, handler):
+        # Defensive registration. box.cfg defines several BOX_* tokens as
+        # [gcode_macro]s (BOX_GO_TO_EXTRUDE_POS, BOX_CHECK_MATERIAL, ...) and some
+        # wrap an existing command via rename_existing. If box.py registers a name
+        # a macro already owns, gcode.register_command aborts klippy at load
+        # ("key57 ... already registered" -- the 2026-06-06 live metal test hit
+        # exactly this on BOX_GO_TO_EXTRUDE_POS). Mirror gcode.py's own collision
+        # check and skip: the macro carries the real motion g-code, this token is a
+        # logged no-op stub, so the macro must win. Revert: replace the body with a
+        # bare self.gcode.register_command(name, handler, desc="box(open): " + name).
+        ready = getattr(self.gcode, "ready_gcode_handlers", None)
+        if ready is not None and name in ready:
+            logging.info("box(open): %s already registered (a macro/module owns it) -- skip", name)
+            self._skipped.append(name)
+            return
+        self.gcode.register_command(name, handler, desc="box(open): " + name)
 
     def _make_stub(self, name):
         def _stub(gcmd):
