@@ -205,7 +205,17 @@ _PLACEHOLDER_GCODE_COMMANDS = (
 
 
 class PresState:
-    """Per-channel trigger thresholds for the pressure sensor."""
+    """Per-channel trigger thresholds for the pressure sensor.
+
+    tri_hold is the LIVE trigger-threshold list the probe arms the firmware with:
+    _arm_sampling reads self.pres.tri_hold at each touch (NOT a frozen config copy),
+    so it is both readable and re-bindable at runtime. The stock nozzle_clear.py
+    (cmd_NOZZLE_CLEAR) depends on exactly this contract -- it reads pres.tri_hold,
+    re-binds it to a scaled-up list (touch_gain) so residual filament does not false-
+    trigger the contact probe during the on-bed wipe, then restores the original. A
+    plain attribute (not a property) is correct because nozzle_clear REBINDS the
+    attribute (prtouch_v3.pres.tri_hold = [...]) rather than mutating in place.
+    """
 
     __slots__ = ("tri_hold",)
 
@@ -235,6 +245,61 @@ class PRTouchEndstopWrapper:
         self.samples_tolerance_retries = config.getint(
             "samples_tolerance_retries", 0, minval=0
         )
+
+        # --- ZHOME re-probe agreement (Z-zero establishment) ----------------
+        # Ground truth: the stock prtouch_v3_wrapper registers
+        # homing:homing_move_end -> _handle_homing_move_end, which, when the
+        # deployed Creality homing.py flags a full-travel Z home with no clean
+        # trigger (z_full_movement_flag=True, set at homing.py:125 and :260),
+        # RE-PROBES the bed up to g28_retry_times times and only accepts the
+        # zero once the running mean of the last 3 contact Z's is within
+        # g28_retry_zthr -- otherwise it lifts g2x_ahig and re-descends. This is
+        # the "probes twice, keeps descending if the two errors are too large"
+        # behaviour that nozzle_clear.py's ZHOME comment depends on. Without it
+        # the open port left ZHOME's zero ~2.2mm high and NOZ_CLEAR's gentle
+        # verify ran to the z_min floor -> key22. Defaults match the stock
+        # X2600 .pyc / Hi .so config (g28_retry_times=20, g28_retry_zthr=0.5,
+        # prth_g28_ahig=1). See agent-findings open_zref_SOURCE_CONFIRMED.
+        self.g28_retry_times = config.getint(
+            "g28_retry_times", 20, minval=1, maxval=50)
+        self.g28_retry_zthr = config.getfloat(
+            "g28_retry_zthr", 0.5, minval=0.001, maxval=1.)
+        # HI bst_cnt / g28_retry_okthr layer (2026-06-09, cre-cython-mapper RE of
+        # the Hi prtouch_v3_wrapper.cpython-39.so; port-contract
+        # hi_bst_cnt_disarm_portcontract_2026-06-09.md). The Hi .so is a strict
+        # SUPERSET of the readable X2600/X2000E .pyc _handle_homing_move_end: the
+        # .pyc bytecode (stock_failed_funcs.dis, co_varname #7 bst_cnt, STORE_FAST
+        # off 96/368) already carries bst_cnt + the chps<=max_chps validity gate;
+        # the Hi .so adds (a) a trailing "bst_cnt:{}" in the debug string (.rodata
+        # @0x111f81, absent from the .pyc format const) and (b) two Hi-only config
+        # keys absent from both .pyc builds: g28_retry_okthr (.so strtab @0x11383e)
+        # and enable_accu_g28 (@0x11384e). bst_cnt is the running count of VALID
+        # (genuine, non-latched) re-probes in one ZHOME loop; g28_retry_okthr is the
+        # minimum count of valid contacts the loop must collect before it accepts
+        # the Z-zero. This gates AGAINST the rapid-cadence contact-pin release-
+        # latency latch (best_indx=61 / step_bst_indx=63 / bst_zoft=-0.0000, trigger
+        # on the first sample) that the spread-only .pyc break otherwise lets into
+        # prozs. Stock does NOT prevent the latch on the wire (the firmware contact
+        # pin PA15->PC7 lags release under the agreement loop's rapid re-descend);
+        # it TOLERATES it by FILTERING the latched touches out of the agreement.
+        #   INFERRED DEFAULT (verification-honest): the okthr numeric default is NOT
+        # recoverable from the stripped .so -- the config-key strings are interned
+        # into .bss PyObject* slots so the getint("g28_retry_okthr", DEFAULT)
+        # literal pool was not VA-resolvable in the disassembled init slices. 3
+        # mirrors the .pyc's 3-sample agreement window and is conservative; the live
+        # NOZ_CLEAR run reveals/corrects it (a stock Hi log's bst_cnt:{} value at
+        # accept-time would give the exact figure). The break comparator form (>=)
+        # is also inferred (the natural "ok threshold" reading). minval=1 keeps the
+        # gate a no-op floor on a perfectly clean machine, maxval=10 caps demand.
+        self.g28_retry_okthr = config.getint(
+            "g28_retry_okthr", 3, minval=1, maxval=10)
+        self.g2x_ahig = config.getfloat(
+            "prth_g28_ahig", 1., minval=0.1, maxval=5.)
+        try:
+            self.def_hmvz = config.getsection("bed_mesh").getfloat(
+                "horizontal_move_z", 5.)
+        except Exception:
+            self.def_hmvz = config.getfloat("def_hmvz", 5.)
 
         # --- F018 nozzle_mcu pin configuration ---
         self.step_swap_pin = config.get("step_swap_pin")
@@ -487,7 +552,165 @@ class PRTouchEndstopWrapper:
         self.z_full_movement_flag = False
 
     def _handle_homing_move_end(self, hmove):
-        pass
+        # ZHOME Z-zero re-probe agreement loop. Ported from the stock
+        # prtouch_v3_wrapper._handle_homing_move_end (X2600 CFS-C .pyc, decompiled
+        # 2026-06-08; identical logic strings present in the Hi cpython-39.so:
+        # "_handle_homing_move_end try reprobe:{} prozs:{} avg:{:.3f}
+        # g28_retry_zthr:{:.3f}", g28_retry_times, g28_retry_zthr, G28_RETRY_TIMEOUT).
+        #
+        # The deployed Creality homing.py SWALLOWS key22 for a full-travel Z home
+        # (name=="z") and instead sets z_full_movement_flag=True + re-fires this
+        # event (homing.py:118-125 and :256-261), delegating the actual bed-finding
+        # to this handler. The prior open port stubbed this with `pass`, so ZHOME's
+        # SET_KINEMATIC_POSITION Z=0 (nozzle_clear.py:95) zeroed against a Z that
+        # never reached real contact -> zero ~2.2mm high -> NOZ_CLEAR's gentle bare
+        # verify ran to the z_min floor with no trigger -> key22. This loop re-probes
+        # the bed until the running mean of the last 3 contact Z's agrees within
+        # g28_retry_zthr, then sets the toolhead Z to that contact, establishing the
+        # zero at the real bed (stock contacts at ~-2.87, ~2.1mm of floor margin).
+        #
+        # Recursion is bounded by homing.py: each re-probe below is a fresh
+        # HomingMove whose __init__ resets z_full_movement_flag=False (homing.py:46),
+        # so the re-probe's own homing_move_end fires with the flag False and
+        # early-returns here.
+        if not self.z_full_movement_flag:
+            return
+        # Only act for the Z contact endstop (this object). On a multi-endstop move
+        # without us in it, there is nothing to do.
+        try:
+            endstops = hmove.get_mcu_endstops()
+        except Exception:
+            endstops = []
+        if endstops and self not in endstops:
+            return
+        phoming = self.printer.lookup_object("homing")
+        toolhead = self.toolhead or self.printer.lookup_object("toolhead")
+        pos = toolhead.get_position()
+        rail_z = [r for r in toolhead.get_kinematics().rails
+                  if r.get_name() == "stepper_z"][0]
+        position_min, position_max = rail_z.get_range()
+        prozs = []
+        bst_cnt = 0
+        for i in range(self.g28_retry_times):
+            # Lift to the top of Z travel, then probe straight down to find the bed.
+            toolhead.set_position(pos[:2] + [position_max] + [pos[3]],
+                                  homing_axes=[2])
+            probe_pos = toolhead.get_position()
+            probe_pos[2] = position_min
+            # Clear the per-touch contact decomposition so a touch that somehow does
+            # not repopulate val_out_index/bst_zoft (it cannot reach here unless
+            # home_wait ran _calc_contact_z, which raises on a short/empty buffer, so
+            # this is belt-and-braces) is treated as INVALID rather than silently
+            # reusing the prior touch's values across the loop.
+            self.val_out_index = None
+            self.bst_zoft = 0.
+            epos = phoming.probing_move(self, probe_pos, self.speed)
+            # HI bst_cnt PER-CONTACT VALIDITY GATE (cre-cython-mapper 2026-06-09;
+            # port-contract hi_bst_cnt_disarm_portcontract_2026-06-09.md §3b;
+            # disasm stock_failed_funcs.dis off 308-368). Reconstruct the stock
+            # pro_idxs[-1][2] = (buf_len - best_indx - 1) "channel-pressure-samples-
+            # after-trigger" (chps) from the attrs _calc_contact_z set during this
+            # probing_move's home_wait:
+            #   self.val_out_index = best_indx (the de-trended pressure inflection,
+            #                                   set at L1149 inside _calc_contact_z)
+            #   self.bst_zoft      = -step_time[si]*speed (Z travelled in the lag,
+            #                                   set at L1164)
+            # Stock probe_finish (DECOMPILED L759):
+            #   self.pro_idxs.append(now_pos[:2] + [buf_len - pres_bst_indx - 1])
+            # and stock _handle_homing_move_end (stock_failed_funcs.dis off 308-368):
+            #   bst_cnt += 1 if (len(pro_idxs)>0 and chps <= max_chps) else 0
+            # A GENUINE contact triggers AT the bed: the pressure trough lands well
+            # before the buffer end -> chps > a few, AND a real Z-lag exists so
+            # |bst_zoft| > 0. A RELEASE-LATENCY LATCH triggers on the first sample:
+            # best_indx pins to the buffer end (61, ~pi_count) -> chps -> ~0..1, and
+            # bst_zoft == 0 (no Z moved). So a valid touch satisfies BOTH
+            # 1 <= chps <= max_chps AND |bst_zoft| > a small floor. (The .pyc gate is
+            # chps<=max_chps only; because the captured Hi latch sits at chps~0..1
+            # which is INSIDE chps<=max_chps, the |bst_zoft|>0 conjunct is the open
+            # port's decisive, directly-captured latch reject -- additive-safe: it
+            # can only reject touches the stock filter would also distrust.)
+            best_indx = self.val_out_index
+            chps = None
+            if best_indx is not None:
+                chps = self.pi_count - int(best_indx) - 1
+            zoft = abs(self.bst_zoft)
+            is_valid = (chps is not None
+                        and 1 <= chps <= self.prth_max_chps
+                        and zoft > 1e-4)
+            # Only a VALID (genuine) touch is admitted into prozs and counted toward
+            # bst_cnt -- latched touches are DISCARDED so they cannot poison the
+            # running mean with +-1.0 coincidence noise. Contact Z is expressed
+            # relative to (position_max - g2x_ahig), matching the stock prozs
+            # accumulation; abs(mean of last 3) is the spread/agreement metric.
+            if is_valid:
+                prozs.append(epos[2] - (position_max - self.g2x_ahig))
+                if len(prozs) > 3:
+                    prozs.pop(0)
+                bst_cnt += 1
+            avg = abs(sum(prozs) / 3.0) if prozs else 999.0
+            # Accept only when the spread agrees (avg < g28_retry_zthr) AND enough
+            # VALID contacts have been collected (bst_cnt >= g28_retry_okthr) AND we
+            # actually have the 3-sample window stock averages over. The Hi .so adds
+            # exactly this bst_cnt>=okthr conjunct on top of the .pyc spread break;
+            # the >= comparator form is INFERRED (see the __init__ provenance).
+            can_brk = (avg < self.g28_retry_zthr
+                       and bst_cnt >= self.g28_retry_okthr
+                       and len(prozs) >= 3)
+            # ZREF-CONVERGENCE FIX (2026-06-09, source-matched + smoke-confirmed):
+            # The re-zero and the lift must fire ONLY after a GENUINE bed descent.
+            # In the stock _handle_homing_move_end (stock_failed_funcs.dis off987
+            # set_position(0); off554 manual_move(g2x_ahig)) every iteration is a real
+            # probe_session.run_probe that fully descends to the bed, so the re-zero
+            # always re-anchors coord 0 AT the bed and prozs converges to 0. This open
+            # port ADDED the bst_cnt validity gate (rejecting the firmware release-
+            # latency latch), but a LATCHED touch fires the endstop on the first sample
+            # with NO descent (key6, trig_pos==start_pos), leaving the toolhead at the
+            # TOP (position_max). The prior code re-zeroed (set_position(0)) and lifted
+            # (manual_move(g2x_ahig)) UNCONDITIONALLY -- so on each latched iteration it
+            # re-defined coord 0 at the TOP and lifted +g2x_ahig from there, shifting the
+            # frame origin up by g2x_ahig. The next GENUINE probe then read epos[2] one
+            # g2x_ahig lower -> prozs pinned at -g2x_ahig (=-1.0), abs(mean) ~1.0 > zthr,
+            # never breaks -> key_g28_retry after 20 (the captured bug). Gating BOTH the
+            # re-zero and the lift on is_valid keeps the frame anchored to the bed: on a
+            # latched touch the toolhead is already at bed+g2x_ahig (lifted by the prior
+            # VALID touch), and the no-descent latch leaves it there, so the next genuine
+            # probe descends exactly g2x_ahig and prozs -> 0. Smoke-reproduced (prozs
+            # plateaus at -1.0 unconditionally; converges to 0 when gated) and matches
+            # the stock invariant "re-zero/lift always follow a real descent".
+            # Re-zero Z to 0 at the genuine contact (stock re-zeros each real pass).
+            if is_valid:
+                toolhead.set_position(pos[:2] + [0.] + [pos[3]], homing_axes=[2])
+            self.print_msg(
+                "DEBUG",
+                "_handle_homing_move_end try reprobe:%d prozs:%s avg:%.3f "
+                "g28_retry_zthr:%.3f bst_cnt:%d (valid:%s chps:%s zoft:%.4f)"
+                % (i, [round(p, 4) for p in prozs], avg, self.g28_retry_zthr,
+                   bst_cnt, is_valid, chps, zoft),
+                force=True)
+            if can_brk:
+                # Accept: set the toolhead Z to the last VALID contact so the
+                # subsequent SET_KINEMATIC_POSITION Z=0 zeroes at the real bed.
+                toolhead.set_position(pos[:2] + [prozs[-1]] + [pos[3]],
+                                      homing_axes=[2])
+                return
+            # Disagreement after a GENUINE touch: lift g2x_ahig (coord, = 1mm above the
+            # just-re-zeroed bed contact) and re-probe. This lift is gated on is_valid
+            # for the same reason as the re-zero above: lifting on a no-descent latched
+            # touch would push the toolhead to bed+2*g2x_ahig and re-introduce the -1.0
+            # plateau (smoke-confirmed: the "relative lift on invalid" variant FAILS).
+            # On a latched/invalid touch the toolhead is left untouched at the top from
+            # the no-descent latch (already bed+g2x_ahig from the prior valid lift), so
+            # the next genuine probe descends exactly g2x_ahig. Rejected/latched touches
+            # do NOT count toward bst_cnt, so the loop re-probes past them until enough
+            # GENUINE touches agree (up to g28_retry_times). The no-descent latch itself
+            # gives the firmware contact pin its release time between descents.
+            if is_valid:
+                toolhead.manual_move(pos[:2] + [self.g2x_ahig], self.lift_speed)
+            if i >= self.g28_retry_times - 1:
+                raise self.printer.command_error(
+                    '{"code":"key_g28_retry", "msg":"G28 retry out of:%d times '
+                    'still error!!", "values": [%d]}'
+                    % (self.g28_retry_times, self.g28_retry_times))
 
     def _handle_home_rails_begin(self, homing_state, rails):
         endstops = [es for rail in rails for es, name in rail.get_endstops()]
@@ -550,10 +773,20 @@ class PRTouchEndstopWrapper:
                 "prtouch_v3: no contact endstop configured. Set prth_endstop_pin to "
                 "the firmware's pressure-trigger pin before probing -- a homing move "
                 "with no endstop would drive the nozzle into the bed.")
-        self._pres_data = []
-        self._step_data = []
-        self._ack_err = None
-        self._arm_sampling()
+        # KEY21 CALL-SITE FIX (2026-06-08, source-matched): home_start does ONLY the
+        # trsync. The per-touch firmware arm (buffer reset + start_pres + the 0.5 s
+        # strain settle + start_step) now lives in probe_prepare(), which Klipper
+        # fires from homing:homing_move_begin at the TOP of HomingMove.homing_move
+        # (homing.py:84) BEFORE print_time is fixed at homing.py:94. Stock does the
+        # same: it has NO home_start override (inherits MCU_endstop.home_start) and
+        # arms entirely in probe_prepare (DECOMPILED L744-752). The prior open port
+        # called _arm_sampling() HERE -- after homing.py:94 committed print_time but
+        # before this mcu_endstop.home_start(print_time) -- so its delay_s(0.5) host
+        # stall pushed print_time into the MCU's past -> "Timer too close" x3 ->
+        # trsync never armed -> home_wait trig_pos:None -> key21 "Communication
+        # timeout during homing z" at the very first Z home (bench verdict
+        # open_prtouch_key6fix_validate_2026-06-08). Moving the arm pre-print_time
+        # (probe_prepare) keeps the dwell off the move-clock-committed path.
         return self.mcu_endstop.home_start(
             print_time, sample_time, sample_count, rest_time, triggered)
 
@@ -594,11 +827,46 @@ class PRTouchEndstopWrapper:
         return self.last_query
 
     def probe_prepare(self, hmove):
+        # KEY21 CALL-SITE FIX (2026-06-08, source-matched): the entire per-touch
+        # firmware arm lives HERE now, matching stock probe_prepare (DECOMPILED
+        # L744-752: wait_moves -> start_pres -> delay_s(0.5) -> start_step). Klipper
+        # fires this from homing:homing_move_begin at homing.py:84 -- the TOP of
+        # HomingMove.homing_move, BEFORE print_time is computed at homing.py:94 --
+        # so the 0.5 s strain-baseline settle inside _arm_sampling() runs on the safe
+        # side of the move-clock commit. probe.py:79-81 fires this PER TOUCH, and the
+        # agreement loop's re-probes go through PrinterHoming.probing_move
+        # (homing.py:319), which builds a FRESH HomingMove (homing.py:322) -> fresh
+        # homing_move() -> fresh homing_move_begin -> fresh probe_prepare, so every
+        # retry re-arms (fresh buffers + fresh start_pres/start_step) automatically,
+        # exactly as it does for stock. home_start() now does ONLY the trsync.
+        self._pres_data = []
+        self._step_data = []
+        self._ack_err = None
+        self._arm_sampling()
         if self.mcu_endstop is not None and hasattr(self.mcu_endstop,
                                                     "probe_prepare"):
             self.mcu_endstop.probe_prepare(hmove)
 
     def probe_finish(self, hmove):
+        # KEY6 LATCH-CLEAR FIX (2026-06-09, source-matched): the stock
+        # prtouch_v3_wrapper de-asserts the contact/swap pin (sta_swap=1) in
+        # probe_finish AFTER EVERY TOUCH, not just once at multi_probe_end.
+        # Ground truth: stock probe_finish (DECOMPILED L754-756; X2000E L783-784)
+        #   self.step.cmd_stop.send([self.step.oid])
+        #   self.pres.cmd_stop.send([self.pres.oid, 1])   # sta_swap=1 DE-ASSERT
+        # probe_finish is the homing:homing_move_end hook probe.py fires per touch
+        # (probe.py:84), so stock clears the latched PA15->PC7 contact pin between
+        # every back-to-back touch: probe_finish(N) de-asserts -> probe_prepare(N+1)
+        # arms fresh. The prior open port disarmed ONLY at multi_probe_end (session
+        # end), so under the agreement loop's rapid lift/re-descend + NOZ_CLEAR's
+        # tight probe cadence the pin stayed LATCHED from the prior touch; the next
+        # MCU_endstop.home_start saw PC7 already at the trigger level -> trsync
+        # fired on the first sample -> start_pos==trig_pos -> homing.py logs
+        # key6 "Probe triggered prior to movement" + returns a bogus z (the 8x
+        # key6 / best_indx=2/3 escapes in open_prtouch_FIXED_validate). Sending
+        # sta_swap=1 here, per touch, clears the latch before the next descent.
+        # (Same de-assert byte as _disarm_sampling, so no MCU-layout change.)
+        self._disarm_sampling()
         if self.mcu_endstop is not None and hasattr(self.mcu_endstop,
                                                     "probe_finish"):
             self.mcu_endstop.probe_finish(hmove)
@@ -627,12 +895,41 @@ class PRTouchEndstopWrapper:
         # arm sampling with the captured stock args
         pres_tick = int(self.pres_acq_tkms * self._mcu_freq / 1000)
         step_tick = int(self.step_acq_tkms * self._main_freq / 1000)
-        th = list(self.pres_tri_hold) + [4000, 10000, 500]
+        # Arm from the LIVE pres.tri_hold (not the frozen config copy
+        # self.pres_tri_hold), so a runtime re-bind of pres.tri_hold actually
+        # changes the firmware trigger threshold. This is what makes the stock
+        # nozzle_clear touch_gain scaling effective: nozzle_clear sets
+        # prtouch_v3.pres.tri_hold = [v*gain ...] before its on-bed PROBE/ZHOME
+        # touches and restores it after, so reading pres.tri_hold here applies the
+        # raised threshold to start_prtouch_pres. Falls back to the config list if
+        # pres or its tri_hold is ever absent. NOTE: the three trailing constants
+        # (4000, 10000, 500) are the captured stock start_prtouch_pres defaults
+        # that backfill when fewer than three thresholds are supplied.
+        live_th = getattr(getattr(self, "pres", None), "tri_hold", None)
+        if not live_th:
+            live_th = self.pres_tri_hold
+        th = list(live_th) + [4000, 10000, 500]
         lmt_dead = self.config.getint("lmt_dead", 128)
         self.start_pres_cmd.send([
             self.pres_oid, self.pres_cfg_regs, pres_tick,
             self.ned_tftr, self.ned_hftr, self.ned_lftr,
             th[0], th[1], th[2], lmt_dead])
+        # STRAIN-BASELINE SETTLE (source-matched): stock probe_prepare dwells
+        # delay_s(0.5) BETWEEN start_prtouch_pres and start_prtouch_step
+        # (DECOMPILED L747-752; X2000E L772-779). It lets the nozzle strain-gauge
+        # acquisition pipeline started by start_pres establish before the step
+        # recorder + trsync begin sampling. _arm_sampling() is now invoked ONLY from
+        # probe_prepare() (homing:homing_move_begin, homing.py:84) -- BEFORE
+        # homing.py:94 fixes print_time -- so this delay_s() host pause is on the
+        # safe (pre-move-clock) side, exactly like stock. It must NEVER be called on
+        # the home_start() path (post-print_time): a host stall there makes
+        # print_time stale -> "Timer too close" -> key21 (bench verdict
+        # open_prtouch_key6fix_validate_2026-06-08). The per-touch latch-clear that
+        # eliminated key6 is the probe_finish de-assert (sta_swap=1), independent of
+        # this dwell. Configurable; default = the stock 0.5 s.
+        if self.toolhead is not None:
+            self.delay_s(self.config.getfloat(
+                "prth_arm_settle_s", 0.5, minval=0., maxval=2.))
         self.start_step_cmd.send([self.step_oid, step_tick])
 
     def _disarm_sampling(self):
