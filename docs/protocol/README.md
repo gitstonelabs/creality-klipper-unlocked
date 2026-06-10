@@ -153,7 +153,7 @@ Direction is host-to-device for requests; responses come back on the same addres
 
 | func | name | direction | request data | response | Source |
 |---|---|---|---|---|---|
-| `0xA0` | `CMD_SET_SLAVE_ADDR` | host -> dev | UniID + assigned address | echo | [capture] `f7011100a001014f4930201030330e473438372b` |
+| `0xA0` | `CMD_SET_SLAVE_ADDR` | host -> dev | UniID + assigned address | echo | [example] `f7011100a0010100112233445566778899aabb44` (synthetic device ID) |
 | `0xA1` | `CMD_GET_SLAVE_INFO` | host -> bcast `0xFE` | `[fe fe]` | per-box UniID frames | [capture] `f7fe0500a1fefef8` |
 | `0xA2` | `CMD_ONLINE_CHECK` | host -> dev | none | liveness | [capture] `f7010300a2da` |
 | `0xA3` | `CMD_GET_ADDR_TABLE` | host -> dev | none | address table | [capture] `f7010300a3dd` |

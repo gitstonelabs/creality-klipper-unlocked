@@ -409,6 +409,20 @@ class Motor_Control:
         self.is_ready = True
         self.gcode.respond_info("All motors are normal" if self.present
                                 else "motor_control: no RS485 motors (all STEP/DIR)")
+        # CFS-CONNECT FIX (2026-06-08, cfs_open_notconnecting_diagnosis): the stock
+        # motor_control_wrapper.so emits send_event('auto_addr:start') once it is ready
+        # (the literal string is in the .so); the open port dropped that emission. With
+        # [motor_control] switch:1, auto_addr.py registers _on_auto_addr_start on the
+        # 'auto_addr:start' event (NOT klippy:ready), so WITHOUT this emit the whole
+        # auto_addr chain never runs: no 0xa3 enroll, no 0xa1/0xa2 ~1s heartbeat, and the
+        # CFS de-enrolls and drops off the bus. Emitting it here unblocks that chain.
+        # SAFE INLINE: auto_addr._on_auto_addr_start is a pure KICKOFF -- it binds
+        # serial_485 then does reactor.register_callback(self._process_initial_set) and
+        # returns; the blocking enroll runs in a LATER reactor dispatch, not inside this
+        # send_event. So the motor probe and the addressing enroll do not stack into one
+        # long synchronous block. ONE-SHOT: _do_ready_io is gated by _ready_io_started
+        # (returns early on re-entry), so this emits exactly once. Revert: delete this emit.
+        self.printer.send_event('auto_addr:start')
 
     def _decode_param(self, raw, is_int):
         if raw is None:
