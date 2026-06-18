@@ -33,6 +33,10 @@ The format follows Keep a Changelog. Maturity ladder: stub, scaffold, source-dra
 
 - **CFS open stack (`box.py` choreography + `auto_addr.py` + `motor_control.py`): offline-verified, hardware-pending.** The connect and deploy-safety fixes (below) and the box tool-change choreography are reverted/stashed on the printer (stock CFS is live). A cross-check against the readable `box_control.pyc` flagged three items for the next pass: the `0x0f` feeder-motor RELEASE at change completion is missing from both the port and the `box.cfg` macros (highest priority), the load is open-loop where stock interleaves wheel/buffer feed checks, and the form-tip retract before the cut is absent (likely moot on the Hi mechanical cut, unverified). See `reverse-engineering/agent-findings/box_choreography_crosscheck_2026-06-09.md` and `NEXT_ACTIONS_2026-06-10.md`.
 
+### Verified
+
+- **Current against stock Hi_Klipper V1.1.0.50** (released 2025-11-07; diffed 2026-06-17). The published OTA and the IMAGEWTY recovery image for V1.1.0.50 were extracted and compared to this fork. Creality's own open modules (`auto_addr`, `external_material`, `io_remap`, `base_info`) are byte-identical, and all six `.cpython-39.so` wrapper blobs are MD5-unchanged from the baseline these ports were built against. No new module and no newly-readable func code appeared. The open ports track the latest stock release; there is no upstream drift to chase.
+
 ## [0.1.0] - 2026-06-05
 
 First assembly of the unlocked stack: the complete set of Creality Hi Klipper extra modules collected in one repo, with the proprietary `*.cpython-39.so` wrappers replaced by open GPL-3.0 Python. Each module is named to match its Klipper `[section]` so it loads in place of the stock binary with no loader change. The RS485 modules share one transport, one `0xF7` frame format, and CRC-8 (poly `0x07`, init `0x00`).
