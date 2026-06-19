@@ -21,13 +21,22 @@
 #     normal" for the UI.
 # => X stays a managed closed-loop servo, Y runs on the S42C, the printer boots AND homes.
 #
+# *** UPDATE 2026-06-18 ***: the Y RS485 chip was RMA-replaced; the stock Y FOC servo is now LIVE on
+# the bus at 0x82 and is captured + wire-validated (captures/motor-re/stock_cal_20260618). The
+# defensive design above is RETAINED on purpose: tolerate-missing-motor and physical-endstop homing
+# stay correct whether Y is a live servo or a STEP/DIR substitute, and the closed-loop stall endstop
+# stays a no-op (re-enable only with a dedicated Y stall-homing capture, to avoid the homing.py
+# stall-endstop bool bug). With Y live and the X+Y param map validated, [motor_control] push now
+# defaults ON and re-pushes the validated FOC tune (diffs only) at ready.
+#
 # *** Status: PROTOCOL DECODED (see captures/motor-re/MOTOR_PROTOCOL_DECODED.md). ***
 # The FOC param engine is fully decoded from a live X motor_init (klippy.log verbose logging) +
 # auto_addr_wrapper.py source: func 0x0E read-addr, 0x0C block-read, 0x06 param read/write/apply
 # (sub 0x02/0x01/0x03), float32-LE values. read_param/write_param/apply_params implement it. The
-# param PUSH is left DISABLED by default (board retains flashed params -> X moves+homes already;
-# enabling needs the idx->cfg-name map, a mechanical cross-ref of motor_control.cfg). Stall/version/
-# protection funcs only appear during homing/calibration -> still None, handlers no-op.
+# idx->cfg-name map is wire-validated for both X (0x81) and Y (0x82) by the 2026-06-18 stock capture
+# (captures/motor-re/stock_cal_20260618), so the param PUSH now defaults ON: it writes only the params
+# that differ from the servo's current value, then applies. Stall/version/protection funcs only appear
+# during homing/calibration -> still None, handlers no-op.
 #
 # Frame contract (serial_485 adds 0xF7 + CRC): pass bytes([addr, len, status, func, *data]).
 #   addr: X=0x81, Y=0x82  (NUM n -> 0x80+n)
@@ -192,7 +201,7 @@ class Motor_Control:
         self.gcode = self.printer.lookup_object('gcode')
         self.switch = config.getint('switch', 1)
         self.retries = config.getint('retries', 4)
-        self.push = config.getint('push', 0)   # 1 = re-push FOC params from cfg at ready (else keep flashed)
+        self.push = config.getint('push', 1)   # default ON since 2026-06-18 (X 0x81 + Y 0x82 param map wire-validated); set push:0 to keep the servo's flashed tune
         self.is_ready = False               # homing_override checks this before allowing G28
         self._ready_io_started = False      # idempotency: _handle_ready AND toolhead's set_motor_pin both trigger _do_ready_io
         self._serial = None
@@ -436,8 +445,10 @@ class Motor_Control:
     def _configure_motor(self, m):
         # Real FOC param push, driven by the validated idx<->name map. Replicates stock motor_init:
         # for each cfg param, READ the servo's current value; if it differs, WRITE the cfg value;
-        # then APPLY. GATED behind [motor_control] push:1 (default off) -- the board already runs on
-        # its flashed tune, so this is an optional refresh; we never silently re-tune a live servo.
+        # then APPLY. Gated behind [motor_control] push (default ON since the 2026-06-18 capture
+        # wire-validated the idx->name map for both X 0x81 and Y 0x82). Only params that DIFFER from
+        # the servo's current value are written, so on a matching board this is a no-op plus apply;
+        # set push:0 to keep the flashed tune untouched.
         if not self.push:
             logging.info("motor_control: %s present (0x%02x); keeping board's flashed FOC tune "
                          "(set [motor_control] push:1 to re-push from cfg)", m['name'], m['addr'])

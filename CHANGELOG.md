@@ -13,6 +13,7 @@ The format follows Keep a Changelog. Maturity ladder: stub, scaffold, source-dra
 ### Changed
 
 - **`extras/box.py`: CFS box func-code comments upgraded from CANDIDATE to WIRE-CONFIRMED** for the four data/sensor codes that diverge from the readable CAN-build binary (`0x02` slot-material, `0x05` cut-state, `0x08` hardware-status, `0x0c` buffer-state), CRC-verified on the live Hi RS-485 wire (2026-06-09). The CAN binary uses different numbers for these, so the Hi values must not be cross-used. No func-code value changed. See `reverse-engineering/captures/cfs-re/cfs_func_code_map_2026-06-09.md`.
+- **`extras/motor_control.py`: `[motor_control] push` now defaults ON (was off).** The 2026-06-18 stock-HW capture (`reverse-engineering/captures/motor-re/stock_cal_20260618`) wire-validated the FOC param idx-to-name map against both live servos: X at `0x81` and the RMA-replaced, now-live Y at `0x82` (139/139 RX frames CRC-OK, all 11 Y param indices echo-matching the cfg). The port now re-pushes the validated FOC tune at ready like stock, writing only params that differ from the servo's current value (set `push:0` to keep the flashed tune). Header updated: Y is no longer a dead chip / S42C substitute but the live validated stock servo; the tolerate-missing-motor design, physical-endstop homing, and the closed-loop stall-endstop no-op are all retained.
 
 ### Security
 
