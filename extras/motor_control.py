@@ -133,6 +133,16 @@ def decode_fault(block):
         out.append('unknown protection fault (no bit matched the assumed map)')
     return out
 
+# --- broadcast wake (CONFIRMED 2026-06-26 stock_servo capture, stock_motor.log:91) ---
+# Stock motor_init's VERY FIRST bus frame, before any directed servo read, is a broadcast
+# read-addr: f7 ff 04 00 0e 01 <crc> -> recv_result:None (no reply expected). The directed
+# reads f7 81/82 04 00 0e 02 follow ~258ms later and DO answer. On this hardware the open
+# port skipped this frame and every directed read times out; the box at 0x01 (which needs no
+# motor wake) works at the same phase -> the missing broadcast wake is the motor-specific
+# discriminator. data byte is 0x01 here (vs 0x02 for the directed read).
+BROADCAST_ADDR      = 0xFF
+BROADCAST_WAKE_DATA = 0x01
+
 # --- function codes (DECODED 2026-06 from live X handshake; captures/motor-re/) ---
 FUNC_READ_ADDR  = 0x0E     # data [0x02] -> response data byte = the motor's address   (CONFIRMED)
 FUNC_BLOCK_READ = 0x0C     # data [block_id] -> 8-byte ID/info block                   (CONFIRMED)
@@ -203,6 +213,14 @@ class Motor_Control:
         self.retries = config.getint('retries', 4)
         self.push = config.getint('push', 1)   # default ON since 2026-06-18 (X 0x81 + Y 0x82 param map wire-validated); set push:0 to keep the servo's flashed tune
         self.is_ready = False               # homing_override checks this before allowing G28
+        # BUS-OWNERSHIP GATE (B1, 2026-06-30): stock runs ALL motor I/O ALONE on the 0xF7 bus in
+        # _connect before any box 0xa0 enroll / 0x0a state scan. On the open stack the box.py
+        # _deferred_probe 0x01-0x04 0x0a scan can otherwise interleave with the directed servo
+        # reads and starve them (Y 0x82 never catches a clean window -> "silent -> skipping").
+        # bus_owned is set True the instant _do_ready_io starts and cleared when it finishes; the
+        # box probe checks motor_control.bus_owned and DEFERS while it is True (bounded -- see
+        # _do_ready_io + box._motor_bus_busy). Public attr so box.py can read it via lookup_object.
+        self.bus_owned = False
         self._ready_io_started = False      # idempotency: _handle_ready AND toolhead's set_motor_pin both trigger _do_ready_io
         self._serial = None
         self.present = []                   # motors that actually answered RS485
@@ -227,6 +245,51 @@ class Motor_Control:
         except Exception:
             pass
 
+        # Cutter-cal constants (MOTOR_CHECK_CUT_POS). cut_pos_offset lives in [motor_control]
+        # (motor_control.cfg:10 = -0.4); position_max_cut_x is the reject ceiling (decode doc
+        # section 6 = 285.0, NOT present in the stock cfg so it defaults here). Both are read
+        # from THIS section so the operator can override without touching [box]. The push
+        # target (check_cut_pos_x_max=280) and pre-position (pre_cut_pos_x=240) live in [box]
+        # and are read at command time via box._pf (single source of truth for the cut rail).
+        self.cut_pos_offset = config.getfloat('cut_pos_offset', -0.4)
+        self.position_max_cut_x = config.getfloat('position_max_cut_x', 285.0)
+
+        # ---- X stall endstop on PA8 (motor_x_stall), for cutter-cal stock-match ----
+        # STOCK GROUND TRUTH (all 3 cut-cal captures + motor_control_so.strings): the cut push is
+        # ONE continuous slow X move that AUTO-HALTS on the X FOC servo's hardware stall pin
+        # (motor_x_stall: PA8, motor_control.cfg:11) used as a Klipper sensorless-homing endstop --
+        # the .so binds motor_stall_pin_name / setup_max_duration / lookup_query_command (trsync
+        # homing primitives). There is NO incremental 0.5mm step loop and NO 485 protection poll
+        # during the push on the wire. To replicate stock EXACTLY we build a REAL Klipper MCU_endstop
+        # on PA8 here at config time (so the MCU _build_config callback registers the endstop's
+        # config_endstop / endstop_home / endstop_query commands) and drive the push with
+        # PrinterHoming.manual_home -- the same primitive stock's homing-style move reduces to.
+        #
+        # WHY THIS IS THE FIX FOR THE home_start-bool CRASH: the prior open "closed-loop stall
+        # endstop" returned a bool from home_start, so homing.py (which expects a reactor completion
+        # and calls multi_complete().wait() on it) raised AttributeError -> klippy shutdown. We do
+        # NOT hand-roll an endstop object; we ask ppins for the genuine mcu.MCU_endstop, whose
+        # home_start(print_time,...) returns the real _trigger_completion. No bool can leak.
+        #
+        # Resolved at config time; steppers are bound lazily at first cut-cal (kinematics aren't
+        # built yet here). Tolerant: if PA8 can't be resolved (e.g. pin renamed) the cut-cal handler
+        # refuses cleanly rather than crashing the printer at load.
+        self._x_stall_pin = config.get('motor_x_stall', None)
+        self._cut_endstop = None
+        self._cut_endstop_steppers_bound = False
+        if self._x_stall_pin:
+            try:
+                ppins = self.printer.lookup_object('pins')
+                # endstop pins support invert/pullup; PA8 may be written `!PA8` / `^PA8` in cfg.
+                self._cut_endstop = ppins.setup_pin('endstop', self._x_stall_pin)
+                logging.info("motor_control: registered X stall endstop on %s (cutter-cal)",
+                             self._x_stall_pin)
+            except Exception:
+                logging.exception("motor_control: could not register X stall endstop on %s; "
+                                  "MOTOR_CHECK_CUT_POS will refuse rather than ram blind",
+                                  self._x_stall_pin)
+                self._cut_endstop = None
+
         # Register every MOTOR_* command the stock macros / UI may call, so none ever throws
         # "Unknown command" mid-homing. Explicit handlers where we have them; logged no-ops
         # (pending capture) for the rest.
@@ -236,6 +299,9 @@ class Motor_Control:
             'MOTOR_CHECK_PROTECTION_AFTER_HOME': self.cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME,
             'MOTOR_AUTO_CHECK_PROTECTION': self.cmd_MOTOR_AUTO_CHECK_PROTECTION,
             'MOTOR_VERSION': self.cmd_MOTOR_VERSION,
+            # Cutter-position calibration: rams X into the cutter post and reads the FOC-stall
+            # X to derive cut_pos_x. HARDWARE-PENDING -- supervised test required (see handler).
+            'MOTOR_CHECK_CUT_POS': self.cmd_MOTOR_CHECK_CUT_POS,
             # Safety/abort + raw-frame tokens, confirmed in cython-api.md section 3.
             # ZDOWN_FORCE_STOP is the fail-unsafe abort path (binary: force_stop/web_force_stop);
             # TRANSPARENT_SEND injects a raw operator frame (binary: transparent_send_gcmd).
@@ -248,6 +314,13 @@ class Motor_Control:
                     'MOTOR_CLEAR_ERR_WARN_CODE', 'MOTOR_ENCODER_CALIBRATE_OFFICIAL',
                     'MOTOR_ELEC_OFFSET_CALIBRATE', 'MOTOR_ELEC_OFFSET_CALIBRATE_ALL',
                     'MOTOR_FLASH_PARAM', 'MOTOR_REBOOT', 'MOTOR_CONTROL', 'MOTOR_CHECK_CUT_POS',
+                    # C6 (2026-06-25 re-review): the stock CALIBRATE_CUT_POS macro is
+                    # {G28?}; SET_LIMITS; MOTOR_CHECK_CUT_POS; M400; RESTORE_LIMITS -- all three
+                    # are .so-registered (no [gcode_macro] body). Register SET_LIMITS/RESTORE_LIMITS
+                    # so the macro stops aborting with "Unknown command". Bodies are capture-gated
+                    # no-ops for now (they likely tighten/restore the X kinematic limit so the cut
+                    # push can reach the cutter post at 280-285 past the normal envelope).
+                    'SET_LIMITS', 'RESTORE_LIMITS',
                     'MOTOR_READ_PIN_IO', 'MOTOR_READ_ALL_PIN_IO', 'MOTOR_VERIFY_SYS_PARAM',
                     'MOTOR_CANCEL_PRINT',
                     # confirmed safety/abort + raw-frame tokens (WRONG-3 fix)
@@ -304,7 +377,67 @@ class Motor_Control:
         if bus is None or func is None:
             return None
         payload = bytes([addr, len(data) + 3, STATUS_OK, func]) + bytes(data)
-        return bus.cmd_send_data_with_response(payload, timeout, retry)
+        # 2026-06-27 v2 FIX (get_response, timeout-honoring): the stock serial_485.so Wrapper
+        # method cmd_send_data_with_response calls completion.wait() with NO waketime, so it
+        # BLOCKS FOREVER on a no-reply read (decoded: bare wait -> reactor.NEVER) and wedges the
+        # gcode pipe. Its inner Serialhdl_485 (bus._serial) exposes
+        # get_response(cmd, timeout, notif_addr, notif_cmd, retries_en) which waits
+        # completion.wait(monotonic()+timeout) and returns None at the deadline. Route all servo
+        # I/O through _bus_request (prefers get_response on the stock .so; falls back to the open
+        # serial_485.py's own timeout-honoring cmd_send_data_with_response).
+        #
+        # *** 2026-06-28 SERVO-SILENCE ROOT-CAUSE FIX (retry plumbing) ***
+        # Ground truth (stock-capture-klippy.log, full 22MB narration): the stock firmware
+        # issues EVERY directed servo frame with a retry budget and counts it down:
+        #   "retries = 4, cmd = 0x81 0x4 0x0 0xe 0x2"  (read-addr)  -- 105x
+        #   "retries = 3 ..." 91x, "retries = 2 ..." 84x, "retries = 1 ..." 76x
+        # i.e. the servo frequently does NOT answer the first attempt; the retry is what gets
+        # the reply (652 motor frames needed >0 retries vs 302 that answered on the first try).
+        # The open stack here hardcoded retries OFF (single 50ms shot), so a first-attempt miss
+        # was final -> X read ~5/10, Y 0/10 on the SAME servos stock reads 10/10. Pass `retry`
+        # through to the transport so reads/writes/apply get stock's multi-attempt behavior.
+        return self._bus_request(bus, payload, addr, func, timeout, retry)
+
+    def _bus_request(self, bus, payload, addr, func, timeout, retry=False):
+        # (addr,func) = the (notifications_addr, notifications_cmd) response-match key. On the stock
+        # serial_485.so use the inner Serialhdl_485.get_response (bus._serial): it honors the
+        # timeout (completion.wait(monotonic()+timeout)) and returns None on no reply, unlike the
+        # Wrapper's cmd_send_data_with_response which waits with no waketime and hangs. The open
+        # serial_485.py has no _serial and its cmd_send_data_with_response DOES honor the timeout,
+        # so fall back to it.
+        #
+        # *** 2026-06-28 retry fix ***: the 5th arg (retries_en / retry) was previously hardcoded
+        # False on BOTH paths, making every servo transaction a single 50ms shot. That is the
+        # direct cause of the ~40% answer rate. Thread the caller's `retry` flag here instead so
+        # read_addr/read_param/write_param/apply_params (which already request retry=True) actually
+        # retry, matching stock's per-frame retry budget. The open serial_485.send_with_response
+        # does `tries = 3 if retry else 1` so retry=True yields 3 attempts on the open transport;
+        # the stock .so's get_response honors its own retries_en the same way. Self-tx echo + the
+        # (addr,func) match key (serial_485 FIX #2) mean a stale/duplicate reply cannot cross-wire
+        # the waiter, so retries are safe.
+        hdl = getattr(bus, '_serial', None)
+        if hdl is not None and hasattr(hdl, 'get_response'):
+            return hdl.get_response(payload, float(timeout), addr, func, bool(retry))
+        return bus.cmd_send_data_with_response(payload, timeout, bool(retry))
+
+    def _broadcast_wake(self):
+        # CONFIRMED 2026-06-26 (stock_motor.log:91): stock motor_init's first bus frame is the
+        # broadcast read-addr f7 ff 04 00 0e 01 <crc>, sent ONCE before any directed servo read.
+        # It returns no reply (recv_result:None); the directed 0x81/0x82 reads only answer AFTER
+        # it. Fire it the same way stock does -- via the normal request path (works on BOTH the
+        # stock serial_485.so and open serial_485.py) but with NO retry and a short timeout, since
+        # a broadcast yields no reply and must not stall the boot probe. Return value is ignored.
+        bus = self._bus()
+        if bus is None:
+            return
+        payload = bytes([BROADCAST_ADDR, 0x04, STATUS_OK, FUNC_READ_ADDR, BROADCAST_WAKE_DATA])
+        try:
+            # Route through _bus_request (get_response on the stock .so) so the wake actually
+            # sends and the no-reply broadcast returns at the timeout instead of hanging.
+            self._bus_request(bus, payload, BROADCAST_ADDR, FUNC_READ_ADDR, _to_s(TIMEOUT_SHORT_TIME_MS))
+        except Exception:
+            logging.exception("motor_control: broadcast wake send failed")
+        logging.info("motor_control: sent broadcast wake ff 04 00 0e 01 (stock motor_init frame 1)")
 
     def read_addr(self, addr):
         # CONFIRMED frame: f7 <addr> 04 00 0e 02 <crc> -> resp f7 <addr> 04 00 0e <addr> 00
@@ -336,11 +469,16 @@ class Motor_Control:
         return None
 
     def apply_params(self, addr, timeout=None):
-        """func 0x06/APPLY -> commit the swept params. True on 0x01 OK."""
+        """func 0x06/APPLY -> commit the swept params. True on the servo's apply-ack.
+
+        The apply reply is f7 <addr> 04 00 06 01 <crc>: the ack data byte is resp[5] == 0x01;
+        the trailing 0x21 ('!') seen in the capture is resp[6] = the CRC trailer, NOT the ack
+        (verified against the frame layout). The original resp[5] == 0x01 check was already
+        correct -- keep it, addr-matched. Verification-only; does not touch the 06 03 apply frame."""
         if timeout is None:
             timeout = _to_s(TIMEOUT_LONG_TIME_MS)    # confirmed: commit is a longer op
         resp = self._send(addr, FUNC_PARAM, [PARAM_APPLY], timeout=timeout, retry=True)
-        return bool(resp and len(resp) >= 6 and resp[5] == 0x01)
+        return bool(resp and len(resp) >= 6 and resp[1] == addr and resp[5] == 0x01)
 
     @staticmethod
     def f32(value):                            # float -> 4 LE bytes
@@ -369,6 +507,61 @@ class Motor_Control:
         if resp and len(resp) >= 7 and resp[1] == addr and resp[4] == FUNC_BLOCK_READ:
             return bytes(resp[5:-1])
         return None
+
+    # ---- cutter-cal bus primitives (func 0x11 stall-mode arm, protection poll) ----
+    def set_stall_mode(self, addr, mode):
+        """Set the FOC servo's stall-detect mode over 485 (func 0x11, data [mode]); echo-verified.
+
+        VALUE SEMANTICS (RE-CORRECTED 2026-06-30 against the fresh byte-identical stock
+        cut-cal sweep 2026-06-30-fullsweep + the independent binary decode; the prior
+        "0x01 arms cut-cal / 0x03 is a post-stall tail" docstring conflated cut-cal with
+        G28 homing and was WRONG -- decode doc section 5 disambiguates them definitively):
+          0x01 = ENTER / ARM the sensorless stall-detect for **G28 HOMING** (X AND Y).
+                 Wire: `f7 81 04 00 11 01 1d`, stock log
+                 "stall mode change motor81: send:0x01 recv:0x01". This is the HOMING path,
+                 NOT cut-cal.
+          0x03 = ENTER / ARM the sensorless stall-detect for **CUT-CAL** (X 0x81 ONLY).
+                 Wire: `f7 81 04 00 11 03 13`, stock log
+                 "set_stall_mode motor_81: send:0x03 recv:0x03". This is what
+                 MOTOR_CHECK_CUT_POS arms; Y is never armed in cut-cal.
+          0x02 = EXIT / disarm (BOTH paths). Wire: `f7 81 04 00 11 02 14`, stock log
+                 "...send:0x02 recv:0x02".
+        The device echoes the requested mode byte back; we treat the echo as the ack.
+
+        Returns True iff the servo echoed back the requested mode byte (stock echo-verify
+        semantics, decode doc section 4 strings); False otherwise."""
+        resp = self._send(addr, FUNC_STALL, [mode & 0xFF],
+                          timeout=_to_s(TIMEOUT_LONG_TIME_MS), retry=True)
+        if resp and len(resp) >= 6 and resp[1] == addr and resp[4] == FUNC_STALL:
+            echo = resp[5]
+            ok = (echo == (mode & 0xFF))
+            logging.info("motor_control: set_stall_mode 0x%02x send:0x%02x recv:0x%02x %s",
+                         addr, mode & 0xFF, echo, "OK" if ok else "MISMATCH")
+            return ok
+        logging.warning("motor_control: set_stall_mode 0x%02x send:0x%02x recv:None (no echo)",
+                        addr, mode & 0xFF)
+        return False
+
+    def check_protection_code(self, addr, timeout=None):
+        """Fast read of the FOC servo's protection/error state (the cut-loop's stall signal).
+        Returns the protection block bytes (truthy on a trip), b'' for a clean/all-zero read,
+        or None on no response. In cut-stall mode (armed via set_stall_mode 0x03) the servo
+        trips its internal protection on contact with the cutter post; the open port has no
+        numeric threshold to compare (the sensitivity lives in the FOC sysparams
+        param_stall_cur_A / param_stall_pos_err_rad, written to servo flash -- decode doc
+        section 3). We treat ANY non-zero protection block as 'tripped'.
+
+        Mechanism = the stock check_protection_code read primitive (decode doc section 5,
+        body @0xa02e0): it reads the servo response; in cut-mode it returns the code to the
+        loop without pausing. We reuse the confirmed func 0x0C [0x0B] protection block read as
+        the underlying wire read (read_protection), which is the same 8-byte protection block
+        the servo exposes; a fast TIMEOUT_SHORT_TIME_MS keeps the poll tight."""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_SHORT_TIME_MS)   # fast poll for the push loop
+        blk = self.read_protection(addr, timeout=timeout)
+        if blk is None:
+            return None
+        return blk if any(blk) else b''
 
     # ---- init at klippy:ready ----
     def _handle_ready(self):
@@ -403,35 +596,80 @@ class Motor_Control:
         if self._ready_io_started:
             return self.reactor.NEVER
         self._ready_io_started = True
-        # Runs in a later reactor dispatch (pause allowed). Probe each configured motor;
-        # tolerate a silent one (it runs as STEP/DIR, e.g. the S42C on Y).
-        self.present = []
+        # OWN THE BUS ALONE for the motor window (B1, 2026-06-30). Set the ownership flag FIRST so
+        # box.py's _deferred_probe 0x0a scan defers immediately, then run the whole motor sequence
+        # under try/finally so bus_owned is GUARANTEED cleared even on an exception -- an unhandled
+        # error must never leave the box gated forever. The window is now bounded (stock micro-
+        # sequence, a few attempts), so nothing waits on it for long.
+        self.bus_owned = True
+        try:
+            self._run_ready_io_sequence()
+        finally:
+            self.bus_owned = False
+        # CFS-CONNECT FIX (2026-06-08): emit auto_addr:start now that the motor window is done and
+        # bus_owned is cleared. auto_addr._on_auto_addr_start binds serial_485 then defers its enroll
+        # via register_callback; box.py's _on_auto_addr_start_probe waits BOX_CONNECT_GATE_DELAY after
+        # this before its 0x0a scan. Both the ownership gate AND this event now agree: no box bus
+        # traffic until the motor probe + configure finish. ONE-SHOT (gated by _ready_io_started).
+        self.printer.send_event('auto_addr:start')
+        return self.reactor.NEVER
+
+    def _run_ready_io_sequence(self):
+        # STOCK ENUMERATE MICRO-SEQUENCE (B1, 2026-06-30, STOCK_DECODE_FIX_PLAN RANK 3 + the
+        # configure-transport decode). Stock reaches BOTH servos on a CLEAN bus first try, every
+        # boot, ZERO timeouts (X 52/52, Y 51/51). The fix is PHASING (own the bus, above) + matching
+        # stock's tight ordering here, NOT a longer retry loop (the old 22s-per-motor grind itself
+        # starved the bus and never let Y catch a clean window). Per wake we read X THEN Y in ONE
+        # sequence off ONE broadcast:
+        #   broadcast  ff 04 00 0e 01   (wake, no reply)
+        #   +0.180 s   directed X read  81 04 00 0e 02
+        #   +0.070 s   directed Y read  82 04 00 0e 02
+        #   +0.835 s   system settle    (before the per-idx configure sweep)
+        # Inter-frame cadence ~20ms is handled inside read_addr/_settle. Bounded to a few attempts
+        # for a cold/contended bus: on a clean bus both answer on attempt 1; a genuinely-silent servo
+        # (a real STEP/DIR sub like the S42C) falls through all attempts and degrades to STEP/DIR.
+        PROBE_ATTEMPTS = 4
+        addrs = [m['addr'] for m in self.motors]
+        answered = {}                               # addr -> True once it answers (read once)
+        for attempt in range(PROBE_ATTEMPTS):
+            if len(answered) >= len(addrs):
+                break
+            # ONE broadcast wake per attempt, then the directed reads with the stock 180/70 gaps.
+            self._broadcast_wake()
+            first = True
+            for m in self.motors:
+                if m['addr'] in answered:
+                    continue
+                # 0.180 before the FIRST directed read of the sweep, 0.070 between subsequent reads.
+                self.reactor.pause(self.reactor.monotonic() + (0.180 if first else 0.070))
+                first = False
+                got = self.read_addr(m['addr'])
+                if got is not None:
+                    answered[m['addr']] = True
+                    logging.info("motor_control: %s (0x%02x) answered on RS485 (attempt %d/%d)",
+                                 m['name'], m['addr'], attempt + 1, PROBE_ATTEMPTS)
+            if len(answered) >= len(addrs):
+                break
+            # Short inter-attempt gap before re-waking on a cold/contended bus (bounded loop).
+            self.reactor.pause(self.reactor.monotonic() + 0.070)
+        self.present = [m for m in self.motors if m['addr'] in answered]
         for m in self.motors:
-            got = self.read_addr(m['addr'])
-            if got is None:
-                logging.warning("motor_control: %s (0x%02x) silent on RS485 -> skipping "
-                                "(running as STEP/DIR, e.g. S42C)", m['name'], m['addr'])
+            if m['addr'] not in answered:
+                logging.warning("motor_control: %s (0x%02x) silent on RS485 after %d clean-bus "
+                                "attempts -> skipping (running as STEP/DIR, e.g. S42C)",
+                                m['name'], m['addr'], PROBE_ATTEMPTS)
                 self.gcode.respond_info("motor_control: %s not on RS485 - skipped" % m['name'])
-                continue
-            self.present.append(m)
+        # F4 (configure-algo decode sec5-6): stock inserts a ~835ms system-startup settle between the
+        # enumerate/block-read phase and the per-idx configure sweep (the wire showed the gap, distinct
+        # from the 20ms per-frame cadence). Let the servos + half-duplex bus settle once before the
+        # sweep so the first per-idx reads land cleanly.
+        if self.present:
+            self.reactor.pause(self.reactor.monotonic() + 0.835)
+        for m in self.present:
             self._configure_motor(m)
         self.is_ready = True
         self.gcode.respond_info("All motors are normal" if self.present
                                 else "motor_control: no RS485 motors (all STEP/DIR)")
-        # CFS-CONNECT FIX (2026-06-08, cfs_open_notconnecting_diagnosis): the stock
-        # motor_control_wrapper.so emits send_event('auto_addr:start') once it is ready
-        # (the literal string is in the .so); the open port dropped that emission. With
-        # [motor_control] switch:1, auto_addr.py registers _on_auto_addr_start on the
-        # 'auto_addr:start' event (NOT klippy:ready), so WITHOUT this emit the whole
-        # auto_addr chain never runs: no 0xa3 enroll, no 0xa1/0xa2 ~1s heartbeat, and the
-        # CFS de-enrolls and drops off the bus. Emitting it here unblocks that chain.
-        # SAFE INLINE: auto_addr._on_auto_addr_start is a pure KICKOFF -- it binds
-        # serial_485 then does reactor.register_callback(self._process_initial_set) and
-        # returns; the blocking enroll runs in a LATER reactor dispatch, not inside this
-        # send_event. So the motor probe and the addressing enroll do not stack into one
-        # long synchronous block. ONE-SHOT: _do_ready_io is gated by _ready_io_started
-        # (returns early on re-entry), so this emits exactly once. Revert: delete this emit.
-        self.printer.send_event('auto_addr:start')
 
     def _decode_param(self, raw, is_int):
         if raw is None:
@@ -442,6 +680,24 @@ class Motor_Control:
             return struct.unpack('<f', raw[:4])[0]
         return raw[0] if raw else None
 
+    # Inter-frame settle for the configure sweep. Stock paces the whole motor_init sweep as one
+    # tight C-serialqueue block (median ~19ms between directed frames on a 230400 8N1 half-duplex
+    # bus). The open fires read/decode/compare/write back-to-back with no gap, so the next TX can
+    # step on the slave's line-turnaround/reply window -> a missed reply that (without retry) was
+    # lost. A small reactor pause between transactions gives the transceiver direction-flip and the
+    # slave's reply time to settle, matching stock's cadence. RAISED 8ms -> 20ms (2026-06-29, F4 /
+    # motor_control_wrapper.configure-algo.cython-api.md sec5-6): the LIVE 2026-06-28 stock connect
+    # capture measured the sweep at MEDIAN 19ms (min 16, max 41) with 0 missed replies across ~120
+    # frames; 8ms was under that and still stepped on the slave's TX->RX line turnaround on a
+    # contended half-duplex bus (X ~5/10, Y ~0/10 reads). 20ms reproduces stock's measured cadence.
+    _FRAME_SETTLE_S = 0.020
+
+    def _settle(self):
+        try:
+            self.reactor.pause(self.reactor.monotonic() + self._FRAME_SETTLE_S)
+        except Exception:
+            pass
+
     def _configure_motor(self, m):
         # Real FOC param push, driven by the validated idx<->name map. Replicates stock motor_init:
         # for each cfg param, READ the servo's current value; if it differs, WRITE the cfg value;
@@ -449,26 +705,67 @@ class Motor_Control:
         # wire-validated the idx->name map for both X 0x81 and Y 0x82). Only params that DIFFER from
         # the servo's current value are written, so on a matching board this is a no-op plus apply;
         # set push:0 to keep the flashed tune untouched.
+        #
+        # *** 2026-06-28 RELIABILITY FIXES baked into the loop ***
+        #  - The gating READ now retries (read_param already passes retry=True; with the
+        #    _bus_request retry fix that is now honored). A missed gating read no longer
+        #    nondeterministically flips skip-vs-write boot-to-boot.
+        #  - A small inter-frame settle (_settle) paces the sweep like stock's serialqueue so the
+        #    next TX does not collide with the slave's reply on this half-duplex bus.
+        #  - Encoding is unchanged and matches the wire: INT_PARAMS (incl 0xAD protect_en, 0xCC
+        #    char_cmd_support, 0xC8 subdivision...) are written as int16-LE (frame len 0x07), all
+        #    others as float32-LE (frame len 0x09). Verified against the stock write set:
+        #    81 07 00 06 01 ad 01 00 (int16) vs 81 09 00 06 01 46 00 00 c8 42 (float32).
+        #  - The PARAM_MAP / INT_PARAMS are intentionally NOT changed: reading the file + the stock
+        #    wire both confirm 0xAD=protection_param_protect_en and 0xCC=cmd_int_param_char_cmd_support
+        #    are byte-correct, and stock writes 0xAD (int16 1) but only READS 0xCC. The earlier
+        #    0xAD<->0xCC transposition hypothesis is disproven; no map edit is warranted.
         if not self.push:
             logging.info("motor_control: %s present (0x%02x); keeping board's flashed FOC tune "
                          "(set [motor_control] push:1 to re-push from cfg)", m['name'], m['addr'])
             return
         written = 0
+        skipped = 0
         for opt, want in m['params'].items():
             base = opt.split('_', 1)[1] if (opt.startswith('x_') or opt.startswith('y_')) else opt
             idx = NAME_TO_IDX.get(base)
             if idx is None:
                 continue
             is_int = idx in INT_PARAMS
+            # READ current (retry-backed now); pace before the read.
+            self._settle()
             cur = self._decode_param(self.read_param(m['addr'], idx), is_int)
             if cur is not None and abs(float(cur) - float(want)) <= max(1e-3, abs(float(want)) * 0.01):
+                skipped += 1
                 continue                                  # already at desired value -> skip (like stock)
+            # WRITE (retry-backed via write_param); pace before the write.
             val_b = self.i16(want) if is_int else self.f32(want)
+            self._settle()
             if self.write_param(m['addr'], idx, val_b) is not None:
                 written += 1
-        self.apply_params(m['addr'])
-        logging.info("motor_control: %s (0x%02x) re-pushed %d changed FOC params + applied",
-                     m['name'], m['addr'], written)
+        # APPLY WITH BOUNDED RETRY (B1, 2026-06-30, STOCK_DECODE_FIX_PLAN RANK 3 point 3): stock's
+        # func 0x06 sub-0x03 apply commits the swept params; the reply f7 <addr> 04 00 06 01 <crc>
+        # (resp[5]==0x01) is the commit-success ack. A swept-but-UNAPPLIED servo silently keeps its
+        # old flashed tune -- configure did nothing. Treat a missing/failed apply ack as a RETRY
+        # condition, never a silent apply=False. Bounded (APPLY_RETRIES) so a genuinely-unresponsive
+        # servo cannot spin here; each attempt is paced by _settle so the commit lands on a clean
+        # line-turnaround. apply_params already uses the long (2000ms) commit timeout + transport retry.
+        APPLY_RETRIES = 3
+        applied = False
+        for att in range(APPLY_RETRIES):
+            self._settle()
+            applied = self.apply_params(m['addr'])
+            if applied:
+                break
+            logging.warning("motor_control: %s (0x%02x) apply commit not acked "
+                            "(attempt %d/%d) -- retrying", m['name'], m['addr'],
+                            att + 1, APPLY_RETRIES)
+        logging.info("motor_control: %s (0x%02x) re-pushed %d changed FOC params (%d already-ok) + "
+                     "apply=%s", m['name'], m['addr'], written, skipped, applied)
+        if not applied:
+            logging.warning("motor_control: %s (0x%02x) FOC apply UNCOMMITTED after %d attempts -- "
+                            "servo keeps its previously-flashed tune", m['name'], m['addr'],
+                            APPLY_RETRIES)
 
     # ---- gcode handlers ----
     def cmd_MOTOR_READ_ADDR(self, gcmd):
@@ -517,6 +814,199 @@ class Motor_Control:
         ver = self.read_version(num_to_addr(num))
         gcmd.respond_info("MOTOR_VERSION NUM=%d -> %s" % (num, ver if ver else 'NO RESPONSE'))
 
+    # ---- cutter-position calibration (MOTOR_CHECK_CUT_POS) ----
+    # !!! HARDWARE-PENDING / SUPERVISED-TEST-REQUIRED !!!
+    # This command deliberately RAMS the X carriage into the cutter post and uses the X FOC
+    # servo's internal stall/over-current protection (armed in mode 0x03) as the contact
+    # detector. There is NO software force/current threshold in the open port -- the trip
+    # sensitivity lives in the FOC servo firmware (param_stall_cur_A / param_stall_pos_err_rad,
+    # decode doc section 3). RUN THIS ONLY WITH AN OPERATOR WATCHING, A HAND ON THE E-STOP, AND
+    # AFTER CONFIRMING THE CUTTER POST IS PRESENT AND THE BED IS CLEAR. A mis-set FOC stall
+    # param could let X grind without tripping; the bounded loop below hard-caps the travel at
+    # check_cut_pos_x_max so it cannot run open-ended, but the first physical test must be
+    # supervised. Per decode doc section 2 + 2026-06-25 stock capture (09_cuttercal.log:7471-7531).
+    #
+    # PORT NOTE (re-derived 2026-06-30 to match STOCK EXACTLY -- supersedes the 2026-06-28 note,
+    # which was "corrected" in the WRONG direction toward the G28 homing path):
+    # STOCK cut-cal (decode doc stock-decode-2026-06-30/cutter-cal.decode.md, 6 byte-identical runs
+    # + the independent binary decode) does this and ONLY this on the motor bus:
+    #   SET_VELOCITY_LIMIT ACCEL=25000 ACCEL_TO_DECEL=25000   (save+restore around it)
+    #   G1 X{pre_cut_pos_x=240} F6000 ; G1 Y200 F8000  (Y200 is a LITERAL clear move) ; M400
+    #   arm  f7 81 04 00 11 03  (set_stall_mode 0x03, X 0x81 ONLY -- Y is NEVER armed in cut-cal)
+    #   G1 X{check_cut_pos_x_max=280} F5000              (the push -- NON-BLOCKING, no M400 yet)
+    #   poll check_protection_code(0x81) until the servo's own FOC protection trips (contact)
+    #   detected = check_cut_pos_x_max(280) + cut_pos_offset(-0.4) = 279.6  (CONFIG-DERIVED,
+    #       NOT the realized toolhead halt X); assert <= position_max_cut_x(285)
+    #   save cut_pos_x = 279.60  (stock: SAVE_CONFIG [box]; open: SAVE_VARIABLE -- key298 workaround)
+    #   exit f7 81 04 00 11 02  (set_stall_mode 0x02, X ONLY) -- exactly ONE exit, no 0x03 tail
+    # The physical stop is BY THE SERVO: its FOC over-current/stall protection trips on cutter
+    # contact and HOLDS X. The host drives NO endstop / trsync / manual_home. There is no software
+    # force/current threshold in the open port -- the trip sensitivity lives in the FOC servo
+    # firmware (param_stall_cur_A / param_stall_pos_err_rad, decode doc section 3).
+    # !!! RUN THIS ONLY WITH AN OPERATOR WATCHING, A HAND ON THE E-STOP, AFTER CONFIRMING THE
+    #     CUTTER POST IS PRESENT AND THE BED IS CLEAR. A mis-set FOC stall param could let X grind
+    #     without tripping; the ~90s wall budget below hard-caps the loop so it cannot run
+    #     open-ended, but the first physical test must be supervised.
+    # ACCEL=25000 is stock (.so SET_VELOCITY_LIMIT literal), not a custom value; kept.
+
+    def cmd_MOTOR_CHECK_CUT_POS(self, gcmd):
+        th  = self.printer.lookup_object('toolhead')
+        box = self.printer.lookup_object('box', None)
+        if box is None:
+            raise gcmd.error("MOTOR_CHECK_CUT_POS: [box] not loaded; cannot read cut rail config.")
+
+        # X FOC servo addr (0x81). Require it actually present on RS485 -- stock arms its FOC
+        # stall mode over 485, so an absent X servo (STEP/DIR substitute) cannot reproduce the
+        # stock routine. Refuse rather than ram blind. (Y 0x82 is NEVER touched in cut-cal.)
+        x_addr = num_to_addr(1)   # 0x81
+        if not any(m['addr'] == x_addr for m in self.present):
+            raise gcmd.error(
+                "MOTOR_CHECK_CUT_POS: X FOC servo (0x%02x) not present on RS485 -- cutter-cal "
+                "needs the servo's stall-detect; aborting (no blind ram)." % x_addr)
+
+        # ---- read config (push target + pre-position from [box]; offset + ceiling from us) ----
+        push_target = box._pf('check_cut_pos_x_max')   # 280.0 ([box]) -- the push target
+        pre_x       = box._pf('pre_cut_pos_x')          # 240.0 ([box])
+        if push_target is None or pre_x is None:
+            raise gcmd.error("MOTOR_CHECK_CUT_POS: need [box] check_cut_pos_x_max and pre_cut_pos_x.")
+        offset  = self.cut_pos_offset                   # -0.4 ([motor_control])
+        pos_max = self.position_max_cut_x               # 285.0 reject ceiling
+        if not (pre_x < push_target <= pos_max):
+            raise gcmd.error(
+                "MOTOR_CHECK_CUT_POS: bad cut rail config: need pre_cut_pos_x(%.2f) < "
+                "check_cut_pos_x_max(%.2f) <= position_max_cut_x(%.2f)."
+                % (pre_x, push_target, pos_max))
+        # CONFIG-DERIVED result (decode doc section 2 step 6 + section 6): stock saves
+        # check_cut_pos_x_max + cut_pos_offset, NOT the realized toolhead halt X. Compute it up
+        # front so the reject ceiling is checked before any motion is committed.
+        cut_pos = push_target + offset                  # 280.0 + (-0.4) = 279.6
+
+        gcmd.respond_info(
+            "MOTOR_CHECK_CUT_POS: HARDWARE-PENDING / SUPERVISED. Arming X FOC cut-stall (0x03) on "
+            "0x%02x X-ONLY, then a non-blocking G1 X%.2f F5000 push while polling "
+            "check_protection_code(0x%02x) for the servo's own contact trip. Result is "
+            "config-derived (%.2f + %.2f = %.2f). Single 0x02 exit at the end. Hand on the E-stop."
+            % (x_addr, push_target, x_addr, push_target, offset, cut_pos))
+
+        # 1. save accel limits to restore, then apply the STOCK literal ACCEL=25000 ACCEL_TO_DECEL=25000
+        #    (.so SET_VELOCITY_LIMIT -- this is stock, NOT a custom value).
+        saved_accel = th.get_max_accel()
+        try:
+            saved_decel = th.get_max_accel_to_decel()
+        except AttributeError:
+            # newer Klipper folded accel_to_decel into a single limit; fall back to accel.
+            saved_decel = saved_accel
+        self.gcode.run_script_from_command(
+            "SET_VELOCITY_LIMIT ACCEL=25000 ACCEL_TO_DECEL=25000")
+
+        armed_x = False
+        # ~90s wall budget: a cold FOC seek from far can take ~58s (decode doc section 2, 8);
+        # this hard-caps the poll so a mis-set stall param cannot let X grind open-ended.
+        wall_budget_s = gcmd.get_float('TIMEOUT', 90.0, above=1.0, maxval=180.0)
+        try:
+            # 2. PRE-POSITION (decode doc section 2 / F5): G1 X{pre_cut_pos_x} F6000 then a LITERAL
+            #    G1 Y200 F8000 clear move (Y200 is stock's literal, NOT pre_cut_pos_y), then M400.
+            self.gcode.run_script_from_command("G90")
+            self.gcode.run_script_from_command("G1 X%.2f F6000" % pre_x)
+            self.gcode.run_script_from_command("G1 Y200 F8000")
+            self.gcode.run_script_from_command("M400")
+
+            # 3. ARM the FOC cut-stall detect: func 0x11 data 0x03 (CUT-CAL), X (0x81) ONLY.
+            #    Expect echo 0x03 (f7 81 04 00 11 03 13). Y is NEVER armed in cut-cal.
+            #    RUNTIME BUS QUIESCE (2026-06-30, B1 runtime half): the arm echo was starved by the
+            #    auto_addr fe..a1 scan hogging the shared 0xF7 bus (recv:None). Own the bus for JUST
+            #    this echo-critical command -- auto_addr._process_loop defers while bus_owned is set.
+            #    Scoped to the arm ONLY (not the whole cut-cal) so the box's 0xa2 keepalive is not
+            #    paused long enough to drop the CFS offline; bus_owned is cleared in a finally.
+            self.bus_owned = True
+            try:
+                armed = self.set_stall_mode(x_addr, 0x03)
+            finally:
+                self.bus_owned = False
+            if not armed:
+                raise gcmd.error("MOTOR_CHECK_CUT_POS: failed to arm cut-stall mode 0x03 on X "
+                                 "(0x%02x) -- servo did not echo; aborting." % x_addr)
+            armed_x = True
+
+            # 4. NON-BLOCKING push toward the target. run_script_from_command queues G1 and returns
+            #    immediately (the toolhead flush timer starts the move within the buffer time); we do
+            #    NOT M400 here so the poll loop below can run while the queued move flushes/progresses.
+            self.gcode.run_script_from_command("G1 X%.2f F5000" % push_target)
+
+            # 4b. POST-ARM SETTLE (2026-06-30): stock waits ~0.8s between the 0x03 arm echo and its
+            #     first check_protection_code (run #1: arm 16:34:20.280 -> poll 16:34:21.084 = 804ms).
+            #     Give the FOC servo that window to shift its control loop into stall-monitoring mode;
+            #     polling immediately can read a not-yet-armed protection block and false-trip.
+            self.reactor.pause(self.reactor.monotonic() + 0.8)
+
+            # 5. POLL check_protection_code(0x81) until the servo's own FOC protection trips on
+            #    cutter contact. Each iteration YIELDS via reactor.pause -- this lets the queued G1
+            #    flush and the servo advance -- then reads the protection block. Break on first
+            #    non-zero (tripped). If the wall budget expires with no trip -> error, nothing saved.
+            deadline = self.reactor.monotonic() + wall_budget_s
+            tripped = False
+            polls = 0
+            while self.reactor.monotonic() < deadline:
+                self.reactor.pause(self.reactor.monotonic() + 0.15)   # yield: flush move + servo move
+                polls += 1
+                prot = self.check_protection_code(x_addr)
+                logging.info("MOTOR_CHECK_CUT_POS: motor_x 0x%02x check_protection_code poll %d -> %s",
+                             x_addr, polls, (prot.hex(' ') if prot else ('clean' if prot == b'' else 'no-resp')))
+                if prot:                                  # non-empty, non-None protection block = trip
+                    tripped = True
+                    break
+            if not tripped:
+                raise gcmd.error(
+                    "MOTOR_CHECK_CUT_POS: no cutter contact within %.0fs (%d polls) / stall param "
+                    "too high -- nothing saved." % (wall_budget_s, polls))
+
+            # 6. Settle the tiny residual queued motion. The servo's own protection has already
+            #    physically stopped X at the cutter and HOLDS it; this M400 just flushes the last
+            #    fraction of a mm of queued move. It MUST happen before the 0x02 exit (below) so the
+            #    servo is not un-protected while the move is still in flight (see CRITICAL note).
+            self.gcode.run_script_from_command("M400")
+
+            # 7. CONFIG-DERIVED result (already computed above). Assert <= position_max_cut_x.
+            gcmd.respond_info(
+                "MOTOR_CHECK_CUT_POS: check_cut_pos_x_max:%.2f cut_pos_offset:%.2f cut_pos:%.2f "
+                "position_max_cut_x:%.2f (config-derived, %d polls)"
+                % (push_target, offset, cut_pos, pos_max, polls))
+            if cut_pos > pos_max:
+                raise gcmd.error(
+                    "MOTOR_CHECK_CUT_POS: computed cut_pos %.2f > position_max_cut_x %.2f -- "
+                    "rejecting (would push past the safe X envelope); nothing saved."
+                    % (cut_pos, pos_max))
+
+            # 8. PERSIST via save_variables (NOT SAVE_CONFIG -- a soft restart trips this Hi's
+            #    key298 rpi-MCU latch). box._cut_pos_x() reads this save_variable FIRST, then
+            #    [box] cut_pos_x, so the value is LIVE immediately with no restart. Stock lands the
+            #    same computed value via SAVE_CONFIG [box] cut_pos_x; only WHERE it lands differs,
+            #    deliberately, for the key298 workaround. This is the ONE allowed deviation.
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=cut_pos_x VALUE=%.2f" % cut_pos)
+            gcmd.respond_info(
+                "MOTOR_CHECK_CUT_POS: saved cut_pos_x=%.2f to save_variables (live now, no "
+                "restart, no SAVE_CONFIG)." % cut_pos)
+        finally:
+            # 9. EXIT stall mode: func 0x11 data 0x02 on X ONLY, exactly ONCE. ALWAYS run -- even on
+            #    abort, whether or not we reached the arm (armed_x) -- so X is never left armed. This
+            #    runs AFTER the M400 (on the trip path), so the move is already settled and the servo
+            #    does not un-protect while motion is still in flight (see CRITICAL move-stop note).
+            # Quiesce the scan for the exit echo too (same reason as the arm); cleared right after.
+            self.bus_owned = True
+            try:
+                self.set_stall_mode(x_addr, 0x02)
+            except Exception:
+                logging.exception("MOTOR_CHECK_CUT_POS: failed exit stall mode 0x02 on X")
+            finally:
+                self.bus_owned = False
+            try:
+                self.gcode.run_script_from_command(
+                    "SET_VELOCITY_LIMIT ACCEL=%.3f ACCEL_TO_DECEL=%.3f"
+                    % (saved_accel, saved_decel))
+            except Exception:
+                logging.exception("MOTOR_CHECK_CUT_POS: failed to restore velocity limit")
+
     # ---- safety / abort + raw-frame (Fix 2: confirmed ZDOWN_FORCE_STOP / TRANSPARENT_SEND) ----
     def cmd_ZDOWN_FORCE_STOP(self, gcmd):
         # Confirmed abort token (binary: force_stop / web_force_stop).  Fail-SAFE behavior:
@@ -560,8 +1050,9 @@ class Motor_Control:
         if bus is None:
             gcmd.respond_info("TRANSPARENT_SEND: serial_485 bus not available")
             return
-        # Confirmed long timeout for an arbitrary operator frame.
-        resp = bus.cmd_send_data_with_response(payload, _to_s(TIMEOUT_LONG_TIME_MS), False)
+        # Route through _bus_request (get_response on the stock .so) so a no-reply poke returns at
+        # the timeout instead of hanging. notif key (addr,func) from payload[0]/payload[3].
+        resp = self._bus_request(bus, payload, payload[0], payload[3], _to_s(TIMEOUT_LONG_TIME_MS))
         gcmd.respond_info("TRANSPARENT_SEND tx=%s -> rx=%s"
                           % (payload.hex(' '),
                              (bytes(resp).hex(' ') if resp else 'NO RESPONSE')))

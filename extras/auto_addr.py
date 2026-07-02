@@ -74,7 +74,7 @@
 #   [auto_addr]
 #   debug: 0                            # set to 1 for verbose logging
 #   enable_mb: True                     # set False if you have no CFS boxes
-#   enable_clm: True                    # set False if you have no S42C smart steppers
+#   enable_clm: False                   # default OFF; CLM pool 0x81-0x84 collides with the motor_control FOC servo at 0x81. Enable only with RS485 CLM steppers and no FOC servo.
 #   enable_btm: False                   # belt-tension motors default off
 #
 # Events emitted on the Klipper bus (for other modules to hook):
@@ -186,6 +186,15 @@ MAX_SET_TIMES = 2
 TIMEOUT_SHORT = 0.05
 TIMEOUT_MEDIUM = 0.1
 TIMEOUT_LONG = 1.0
+# B1 TRANSPORT FIX (2026-06-30, b1-transport-decode/B1_FIX_DESIGN.md): the broadcast identify
+# CMD_GET_SLAVE_INFO (0xA1, addr 0xFE) gets NO reply on an idle bus, so send_with_response held the
+# shared serial_485 bus_lock the FULL TIMEOUT_LONG(1.0s) per DEAD scan, re-issued per-table each loop
+# pass (~2s stacked). That starved directed 0x81/0x82 servo commands (runtime cut-cal set_stall_mode
+# -> recv:None -- the servo never reached the wire before its own timeout). Stock serializes the same
+# single-pending bus but does NOT hog the line; a real slave answers 0xA1 in ~6ms (stock decode). So
+# the dead-scan no-answer window must be short: 0.1s = ~16x the ~6ms real answer, frees the lock fast,
+# does not miss an enroll. (Enrollment of the box uses the 0xa3 seed path, unaffected.)
+TIMEOUT_SCAN_BROADCAST = 0.1
 # GET_ADDR_TABLE (0xa3) slow-boot timeout. FIX (2026-06-08, the 0xa3 timeout/contention race):
 # the present box answers 0xa3 ~2.0 s LATE during the boot window (it is busy answering
 # box.py's connect-init burst + serial_485's bus_lock is held up to ~2 s by other consumers'
@@ -209,7 +218,7 @@ CMD_RETRY_MAP = {
 }
 
 CMD_TIMEOUT_MAP = {
-    CMD_GET_SLAVE_INFO: TIMEOUT_LONG,
+    CMD_GET_SLAVE_INFO: TIMEOUT_SCAN_BROADCAST,   # B1 fix: was TIMEOUT_LONG(1.0) -- hogged the bus_lock on the dead broadcast
     CMD_SET_SLAVE_ADDR: TIMEOUT_SHORT,
     CMD_GET_ADDR_TABLE: TIMEOUT_GET_ADDR_TABLE,
     CMD_ONLINE_CHECK: TIMEOUT_MEDIUM,
@@ -320,7 +329,7 @@ class AutoAddr:
         # Configurable knobs
         self.debug = config.getboolean("debug", False)
         self.enable_mb = config.getboolean("enable_mb", True)
-        self.enable_clm = config.getboolean("enable_clm", True)
+        self.enable_clm = config.getboolean("enable_clm", False)  # default OFF: CLM pool 0x81-0x84 collides with the motor_control RS485 FOC servo at 0x81 (caused a key60 x_axes-NULL G28 shutdown 2026-06-20). Enable only with RS485 CLM steppers and no FOC-servo collision.
         self.enable_btm = config.getboolean("enable_btm", False)
 
         # Build per-type tables, only including the ones the user enabled
@@ -1050,9 +1059,20 @@ class AutoAddr:
         manual filament-load procedure the box module pauses us).
         """
         box_obj = self.printer.lookup_object("box", None)
+        mc_obj = self.printer.lookup_object("motor_control", None)
         while True:
             if self.printer.is_shutdown():
                 return self.reactor.NEVER
+
+            # BUS-OWNERSHIP DEFER (B1 runtime, 2026-06-30): motor_control briefly OWNS the shared
+            # 0xF7 bus for its echo-critical servo handshakes -- the boot enumerate AND the runtime
+            # cut-cal 0x03 arm / 0x02 exit. While it does, our fe..a1 scan must stay off the bus so
+            # the servo's echo is not starved (the recv:None failure). Use a SHORT re-check (0.2s),
+            # NOT the 10s filament-op pause, so we resume the moment motor_control releases -- the
+            # window is sub-second and the 0xa2 keepalive must not stall long enough to drop the CFS.
+            if mc_obj is not None and getattr(mc_obj, "bus_owned", False):
+                self.reactor.pause(self.reactor.monotonic() + 0.2)
+                continue
 
             # Skip while box is doing a manual filament op
             if box_obj is not None:

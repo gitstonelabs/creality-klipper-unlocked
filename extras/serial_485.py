@@ -51,15 +51,91 @@
 #           Internal only; no public API change.
 #   To revert: restore serial_485_wrapper.py.20260606-225252.bak beside this file.
 #
+# CHANGELOG (2026-06-20, cre-klipper-bug-hunter, SHAKEDOWN_PLAN item 4 multi-consumer):
+#   M-MC1   Pending-waiter REGISTRY. The single `self.pending` slot + `self.pending_match`
+#           pair is replaced by `self.pending`, a dict keyed on the (addr, cmd) 2-tuple whose
+#           value is a FIFO deque of waiter records (completion + match). _dispatch routes an
+#           incoming frame to the OLDEST waiter registered for that exact (addr, cmd) and
+#           completes only it. This (a) keeps FIX #2's wrong-device-can't-satisfy-the-waiter
+#           guarantee at the data-structure level (a frame is only ever handed to a waiter that
+#           asked for that (addr, cmd)), and (b) supports MORE THAN ONE outstanding waiter
+#           (box + motor_control + steer), which the single slot could not represent. Mirrors
+#           the binary's `pending_notifications`/`handlers` table (cython-api.md s3) rather than
+#           its single-frame model. Wildcard (addr=None / cmd=None) waiters are kept in a
+#           separate bucket and matched after exact buckets, so a specific waiter always wins
+#           its own reply.
+#   M-MC2   Half-duplex exclusion unchanged in intent (reactor.mutex bus_lock) but now also
+#           CORRECT under overlap: even if two greenlets' transactions were ever to overlap
+#           (e.g. a future relaxation of the per-transaction lock, or the binary's interleaving
+#           transport), the registry routes each reply to its own waiter instead of the first
+#           parked completion. The lock still serializes the actual on-wire TX so a half-duplex
+#           collision cannot occur on this transport.
+#   M-MC3   quiesce() now fails/completes ALL registered waiters (every bucket) with None on
+#           klippy:shutdown / firmware_restart, not just the one slot. No reactor pause in the
+#           shutdown path; handlers still never raise.
+#   Public API UNCHANGED: cmd_send_data_with_response(data_send, timeout, retry),
+#   cmd_485_send_data, register_response(callback, function_code, address), add_send_data,
+#   remove_send_data and the CRC-8 path are byte-for-byte the same surface. Single-consumer
+#   G28 path is preserved (one waiter -> one bucket -> same complete-on-match behavior).
+#   To revert: restore serial_485.py.20260620-152513.bak beside this file.
+#
+# CHANGELOG (2026-06-28, reader-thread RX refactor):
+#   RX-THREAD  The receive path moved OFF the reactor greenlet and onto a dedicated daemon
+#           reader thread. PROBLEM: the old reactor register_fd(fd, _handle_readable) RX is
+#           serviced on the reactor greenlet; under reactor load the UART read landed AFTER the
+#           waiter's short read window, so the servo reply was missed -> ~50-85% read success
+#           even though a wire tap PROVED the bus is CRC-clean and the slave replies ~1:1. The
+#           misses were RX-SERVICING LATENCY, not the wire. FIX: a plain threading.Thread
+#           (daemon, default priority) does select([fd], timeout) + non-blocking os.read and
+#           runs the SAME framing loop (_parse) to slice complete frames, pulling each reply
+#           off the UART the instant it arrives (like the stock chelper's serialqueue reader).
+#
+#           THREAD-vs-REACTOR BOUNDARY (load-bearing, do not blur):
+#             * Reader thread owns ONLY: self.fd (read side / os.read), self.rx_buf (byte
+#               accumulator + framing -- now reader-thread-PRIVATE), self._reader_run flag,
+#               and the hand-off call reactor.register_async_callback(...). It NEVER touches
+#               the pending registry, completions, _tx_echo, response_cbs, bus_lock, or any
+#               other reactor internal.
+#             * For each fully-parsed frame the reader thread calls
+#               self.reactor.register_async_callback(functools.partial(self._dispatch, frame)).
+#               register_async_callback is one of the TWO thread-safe reactor entry points
+#               (queue.Queue + wake-pipe). It later runs callback(eventtime) EXACTLY ONCE on
+#               the REACTOR thread; the partial expands to self._dispatch(frame, eventtime),
+#               matching the existing _dispatch(self, frame, eventtime) signature.
+#             * THEREFORE the entire waiter/registry/completion/_tx_echo path stays on the
+#               reactor greenlet, single-threaded, UNTOUCHED -- no lock added to pending.
+#               _dispatch, _deliver_to_waiter, _register/_unregister_waiter, send(),
+#               send_with_response(), bus_lock and the echo guard are byte-for-byte unchanged.
+#
+#           LIFECYCLE: the reader thread lives connect()..disconnect(), NOT across quiesce.
+#             * connect(): open + config the fd, THEN start the reader thread.
+#             * disconnect(): set the stop flag, join() with a bounded timeout (the loop's only
+#               blocking call is select() with a finite timeout, so it wakes and observes the
+#               flag within one timeout period -> no hang), THEN os.close the fd. fd close is
+#               LAST so no os.read is in flight when the fd number is freed (avoids EBADF /
+#               fd-reuse). If the bounded join still finds the thread alive, close the fd as a
+#               forcing function and join again.
+#             * quiesce() (klippy:shutdown / firmware_restart): does NOT stop the reader thread
+#               and does NOT close the fd -- the bus is re-armed (shutdown=False), reusing the
+#               SAME fd and SAME reader thread WITHOUT a reopen, exactly as the old code reused
+#               the fd. The reader tolerates shutdown=True (frames still arrive, but no waiters
+#               -> _deliver returns False -> response_cbs fan-out or drop, which is fine).
+#           Public API and all return types UNCHANGED.
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
 # gitStoneLabs
 
-import logging, os, termios, fcntl, struct
+import logging, os, termios, fcntl, struct, collections, itertools
+import threading, functools, select, errno
 
 PACK_HEAD   = 0xF7
 CRC_POLY    = 0x07
 TIMEOUT_MAX = 1.0
-READ_CHUNK  = 256
+READ_CHUNK  = 4096           # one syscall drains a back-to-back frame burst off the tty
+SELECT_TIMEOUT = 0.5         # reader-loop wait period; backstop wake (self-pipe is primary)
+MAX_RXBUF   = 65536          # cap the reader's accumulator so line noise can't grow unbounded
+MAX_INFLIGHT = 256           # cap in-flight async _dispatch callbacks queued to the reactor
+MAX_EOF_RUN = 5              # consecutive zero-byte reads tolerated before declaring a real EOF
 
 # Linux RS485 ioctl (drivers/tty): put the UART in hardware RS485 mode (RTS = DE).
 TIOCSRS485               = 0x542F
@@ -67,9 +143,20 @@ SER_RS485_ENABLED        = (1 << 0)
 SER_RS485_RTS_ON_SEND    = (1 << 1)
 SER_RS485_RTS_AFTER_SEND = (1 << 2)
 
+# Modem-line ioctls (set bits / clear bits) -- used to park RTS+DTR to the same static level
+# the stock .so leaves on /dev/ttyS5 (read live as TIOCMGET=0x6). The transceiver is
+# auto-direction (proven 2026-06-27), so this is line-state parity, not direction control.
+TIOCMBIS                 = 0x5416
+TIOCM_DTR                = 0x002
+TIOCM_RTS                = 0x004
+
 
 def crc8(data):
     # CRC-8, poly 0x07, init 0x00, MSB-first, no reflection, no final xor.
+    # Pure function over a byte buffer: no shared state, thread-safe. Called from
+    # _build_frame (TX, reactor thread) AND _dispatch (RX, reactor thread). After the
+    # reader-thread refactor _dispatch still runs on the reactor, so crc8 stays reactor-side;
+    # it is nonetheless safe on either thread because it touches nothing shared.
     crc = 0
     for b in data:
         crc ^= (b & 0xFF)
@@ -82,9 +169,11 @@ def crc8(data):
 
 
 class Serialhdl_485:
-    # Low-level half-duplex RS485 framing over a tty, driven entirely by the Klipper
-    # reactor (single-threaded: a registered fd callback parses incoming frames; a
-    # reactor completion delivers the response to the waiting caller).
+    # Low-level half-duplex RS485 framing over a tty. The RECEIVE path runs on a dedicated
+    # daemon reader thread (os.read + frame slicing); each complete frame is marshalled to the
+    # Klipper reactor greenlet via reactor.register_async_callback so all waiter/completion
+    # logic stays single-threaded on the reactor. The TRANSMIT path (send/send_with_response)
+    # and every waiter/registry/completion operation run on the reactor greenlet, unchanged.
     def __init__(self, printer, port, baud_const, rts_on_send):
         self.printer = printer
         self.reactor = printer.get_reactor()
@@ -92,55 +181,206 @@ class Serialhdl_485:
         self.baud_const = baud_const
         self.rts_on_send = rts_on_send          # True / False / None(skip)
         self.fd = None
-        self.fd_handle = None
+        # --- reader-thread control (RX-THREAD refactor) ---
+        # self._reader     : the daemon Thread (None when not running) -- also the
+        #                    "is-running" sentinel so disconnect() stays idempotent.
+        # self._reader_run : threading.Event; set == "keep looping", cleared == "stop".
+        #                    The reader re-checks it every SELECT_TIMEOUT so a clean stop
+        #                    never depends on bytes arriving.
+        # self._reader_done: set by the reader in its finally so disconnect()/health checks
+        #                    can confirm the thread is truly gone.
+        self._reader = None
+        self._reader_run = threading.Event()
+        self._reader_done = threading.Event()
+        # Self-pipe wake: _stop_reader writes one byte to _wake_w; the reader selects on _wake_r
+        # alongside the tty fd and exits via the run-flag check WITHOUT the tty fd ever being
+        # closed underneath an in-flight select/os.read. This removes the fd-reuse TOCTOU that a
+        # forced os.close(fd)-to-wake would create (see _stop_reader). Created in connect(),
+        # closed in disconnect() AFTER the reader has joined.
+        self._wake_r = None
+        self._wake_w = None
+        # _reader_epoch: bumped each _start_reader. Captured into each _dispatch partial so a
+        # frame queued by an OLD reader (still draining the reactor async queue after a
+        # disconnect/reconnect) is dropped instead of acting on a torn-down/re-armed registry.
+        self._reader_epoch = 0
+        # _inflight: number of _dispatch callbacks the reader has queued to the reactor that have
+        # not yet run. Reader increments under _inflight_lock before register_async_callback and
+        # drops the frame if it would exceed MAX_INFLIGHT (a babbling/flooding device can't grow
+        # the reactor's async queue without bound); _dispatch decrements on the reactor thread.
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
+        # rx_buf is now READER-THREAD-PRIVATE: only _bg_thread/_parse accumulate and slice it.
+        # Created and owned by the reader thread (allocated at the top of _bg_thread), never
+        # rebound by the reactor, so the "reader-thread-private" invariant is literally true.
         self.rx_buf = bytearray()
-        self.pending = None                     # reactor completion awaiting a response frame
-        # (addr, cmd) the in-flight waiter expects, so a frame from the WRONG device on the
-        # shared half-duplex bus cannot satisfy it. Mirrors the binary's response-match key
-        # (notifications_addr, notifications_cmd); see _dispatch / send_with_response.
-        self.pending_match = None               # (addr, cmd) or None
+        # M-MC1: pending-waiter REGISTRY keyed on the (addr, cmd) 2-tuple. value = FIFO deque of
+        # waiter records {id, comp, match}. Supports MORE THAN ONE outstanding waiter (box +
+        # motor_control + steer) and guarantees a frame is only ever handed to a waiter that
+        # asked for that exact (addr, cmd). Mirrors the binary's pending_notifications/handlers
+        # table (cython-api.md s3) instead of the old single-slot model. A waiter whose match
+        # has a None addr or None cmd (wildcard) is stored under the (None, None) bucket and is
+        # only consulted after the exact-(addr,cmd) bucket, so a specific waiter wins its reply.
+        # REACTOR-OWNED: written/read only by _register/_unregister/_deliver/quiesce, all of
+        # which run on the reactor greenlet. The reader thread NEVER touches it (it only enqueues
+        # a register_async_callback), so no lock is required.
+        self.pending = {}                       # {(addr|None, cmd|None): deque([waiter, ...])}
+        self._waiter_seq = itertools.count(1)   # monotonically-increasing waiter id (debug/FIFO)
         self.response_cbs = []                  # [((addr or None, func or None), callback)]
         # M3: half-duplex mutual exclusion. Replaced the old `bus_busy` TOCTOU spin-bool with
         # Klipper's greenlet-aware reactor.mutex(): a real FIFO lock that yields the greenlet
         # while waiting instead of a check-then-set bool two greenlets could both pass.
-        # Purely internal to this handler; no public API change.
+        # Purely internal to this handler; no public API change. GREENLET-aware (NOT a
+        # threading.Lock): reactor-side only, never acquired from the reader thread.
         self.bus_lock = self.reactor.mutex()
         self.shutdown = False                   # set by Serial_485_Wrapper._shutdown (quiesce)
+        # Half-duplex echo guard: the exact frame last written, so _dispatch can drop the Hi's
+        # own transmission heard back on the 2-wire bus instead of completing the waiter with it.
+        # None when no echo is outstanding. See send() / _dispatch(). REACTOR-OWNED: written in
+        # send() and read+cleared in _dispatch(), both on the reactor greenlet -- the reader
+        # thread never reads _tx_echo (echo-compare stays inside _dispatch), so it is race-free.
+        #
+        # COUNT-BASED echo guard (RX-THREAD fix): the async hand-off decouples the echo _dispatch
+        # from the send() that set _tx_echo, so on the identical-frame retry path a STALE queued
+        # echo from attempt 1 can run AFTER attempt 2's send() re-armed the guard with the same
+        # bytes. A single-shot guard would let that stale echo disarm attempt 2's live guard, and
+        # attempt 2's own echo would then be mis-delivered to its waiter as the reply. We instead
+        # COUNT how many identical echoes are owed: each send() of frame==_tx_echo bumps
+        # _tx_echo_owed; _dispatch drops one owed echo per match. N stale echoes drop N echoes,
+        # never one drop + one mis-delivery. Both fields are reactor-only -> still no lock.
+        self._tx_echo = None
+        self._tx_echo_owed = 0
 
     # ---- lifecycle ----
     def connect(self):
+        # DOUBLE-CONNECT GUARD: if connect() ever re-fires without an intervening disconnect()
+        # (klippy:connect re-fire / a reconnect path), tearing down the prior fd + reader first
+        # prevents leaking the old daemon thread and the old fd (an orphaned reader still reading
+        # an unowned fd integer). disconnect() is idempotent, so this is safe when nothing is open.
+        if self.fd is not None or (self._reader is not None and self._reader.is_alive()):
+            logging.error("Serialhdl_485: connect() with transport already open; "
+                          "tearing down prior fd/reader first")
+            self.disconnect()
         logging.info("Serialhdl_485: opening %s (rts_on_send=%s)", self.port, self.rts_on_send)
         fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         self._config_tty(fd)
         self._config_rs485(fd)
+        self._park_modem_lines(fd)
+        # Self-pipe for clean reader wake-on-stop (no closing the data fd under select/read).
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
         self.fd = fd
-        self.fd_handle = self.reactor.register_fd(fd, self._handle_readable)
+        # RX-THREAD: replace reactor.register_fd(fd, _handle_readable) with a dedicated daemon
+        # reader thread. Start it AFTER the fd is open + fully configured. The thread owns the
+        # os.read + framing; each complete frame is marshalled back to the reactor for dispatch.
+        self._start_reader()
 
     def disconnect(self):
-        if self.fd_handle is not None:
-            self.reactor.unregister_fd(self.fd_handle)
-            self.fd_handle = None
+        # Reactor thread. ORDERING IS LOAD-BEARING: stop + join the reader thread BEFORE closing
+        # the fd, so no os.read is ever in flight on a fd number we are about to free (closing
+        # first races the reader -> EBADF or, worse, reading a reused fd). Idempotent: a second
+        # call (self._reader already None) is a no-op for the thread half.
+        self._stop_reader()
+        # Close the tty fd LAST (reader is joined-gone, so no os.read/select is in flight on it).
         if self.fd is not None:
             try:
                 os.close(self.fd)
             except OSError:
                 pass
             self.fd = None
+        # Close the self-pipe AFTER the reader is gone (it selected on _wake_r).
+        for attr in ("_wake_r", "_wake_w"):
+            wfd = getattr(self, attr)
+            if wfd is not None:
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
+    def _start_reader(self):
+        # Reactor thread. Arm the run flag and spawn the daemon reader. daemon=True is a
+        # last-resort backstop (a wedged reader can never block interpreter exit); it is NOT
+        # the stop mechanism -- the run flag + self-pipe wake are.
+        #
+        # Precondition: no live reader (connect()'s double-connect guard joins any prior one).
+        # Fail loud rather than silently leak a thread if that precondition is ever violated.
+        if self._reader is not None and self._reader.is_alive():
+            logging.error("Serialhdl_485: _start_reader with a reader already alive; refusing")
+            return
+        # rx_buf is allocated by the reader thread itself (top of _bg_thread) so it is owned
+        # entirely by the reader for its lifetime -- the reactor never rebinds it.
+        self._reader_epoch += 1
+        with self._inflight_lock:
+            self._inflight = 0
+        self._reader_run.set()
+        self._reader_done.clear()
+        self._reader = threading.Thread(
+            target=self._bg_thread, args=(self.fd, self._wake_r, self._reader_epoch),
+            name="rs485-reader", daemon=True)
+        self._reader.start()
+
+    def _stop_reader(self):
+        # Reactor thread (disconnect). Ask the loop to exit, wake it via the self-pipe (NOT by
+        # closing the tty fd out from under select/os.read -- that opened an fd-reuse TOCTOU on
+        # the force path), then join. The reader selects on [fd, _wake_r]; a one-byte write to
+        # _wake_w makes select return immediately, the reader sees the cleared run flag and
+        # exits. SELECT_TIMEOUT is now only a backstop, not the primary wake. Idempotent: a
+        # second call (self._reader already None) returns at once.
+        #
+        # Crucially the tty fd is NEVER closed here -- disconnect() closes it only AFTER this
+        # returns and the reader has joined-gone, so no os.read/select is ever in flight on a fd
+        # number about to be freed (no EBADF, no fd-reuse onto another subsystem's descriptor).
+        t = self._reader
+        if t is None:
+            return
+        self._reader_run.clear()
+        # Wake the reader immediately via the self-pipe (best effort).
+        if self._wake_w is not None:
+            try:
+                os.write(self._wake_w, b"x")
+            except OSError:
+                pass
+        # _reader_done is the authoritative "reader has run its finally and is exiting" signal;
+        # join is the authoritative "thread object is gone". Wait on the Event first (bounded),
+        # then join to reap. The self-pipe makes this return in microseconds on the happy path.
+        self._reader_done.wait(timeout=SELECT_TIMEOUT * 4)
+        t.join(timeout=SELECT_TIMEOUT * 4)
+        if t.is_alive():
+            # Wedged reader (should be unreachable: the self-pipe wakes select unconditionally and
+            # the run flag is clear). We do NOT close the tty fd to force it -- closing a fd a
+            # live thread may be blocked on is the exact fd-reuse hazard we removed. daemon=True
+            # is the backstop: a stuck reader can never block interpreter exit. Leave it and log.
+            logging.error("Serialhdl_485: reader did not exit after self-pipe wake; "
+                          "leaving daemon thread (NOT force-closing fd to avoid fd-reuse)")
+        self._reader = None
 
     def quiesce(self):
-        # FIX #3: stop the bus cleanly on klippy:shutdown / firmware_restart. Sets the
+        # FIX #3 / M-MC3: stop the bus cleanly on klippy:shutdown / firmware_restart. Sets the
         # shutdown flag so send_with_response refuses to start new traffic or spin
-        # reactor.pause, and wakes any greenlet parked in comp.wait by completing the
-        # pending completion with None (so it returns rather than hanging on the dead bus).
-        # Called from within a shutting-down reactor: must not raise.
+        # reactor.pause, and wakes EVERY greenlet parked in comp.wait (across all (addr, cmd)
+        # buckets) by completing its completion with None, so each returns rather than hanging
+        # on the dead bus. Called from within a shutting-down reactor: must not raise.
+        #
+        # RX-THREAD INVARIANT: quiesce does NOT stop the reader thread and does NOT close the
+        # fd. The bus is re-armed (firmware_restart sets shutdown=False) reusing the SAME fd and
+        # SAME reader thread WITHOUT a reopen -- matching the old code, which also left the fd
+        # registered across quiesce. The reader thread's lifetime is bound to connect..disconnect
+        # only. The reader tolerates shutdown=True: frames still arrive but no waiters exist, so
+        # _deliver_to_waiter returns False and they fall to response_cbs / are dropped.
         self.shutdown = True
-        comp, self.pending = self.pending, None
-        self.pending_match = None
-        if comp is not None and not comp.test():
-            try:
-                comp.complete(None)
-            except Exception:
-                logging.exception("serial_485: error aborting pending on quiesce")
+        # Disarm any outstanding echo guard so a re-arm (firmware_restart) doesn't carry a stale
+        # owed-echo count that could swallow a legitimate post-restart frame.
+        self._tx_echo = None
+        self._tx_echo_owed = 0
+        buckets, self.pending = self.pending, {}
+        for waiters in buckets.values():
+            for w in waiters:
+                comp = w["comp"]
+                if comp is not None and not comp.test():
+                    try:
+                        comp.complete(None)
+                    except Exception:
+                        logging.exception("serial_485: error aborting pending on quiesce")
 
     def _config_tty(self, fd):
         a = termios.tcgetattr(fd)   # [iflag, oflag, cflag, lflag, ispeed, ospeed, cc]
@@ -168,58 +408,229 @@ class Serialhdl_485:
         except (OSError, IOError) as e:
             logging.info("Serialhdl_485: TIOCSRS485 unsupported (%s); assuming auto-direction xcvr", e)
 
-    # ---- rx path (reactor fd callback) ----
-    def _handle_readable(self, eventtime):
-        try:
-            data = os.read(self.fd, READ_CHUNK)
-        except (OSError, BlockingIOError):
+    def _park_modem_lines(self, fd):
+        # Assert RTS+DTR to match the static state the stock .so leaves on /dev/ttyS5
+        # (TIOCMGET read live as 0x6: RTS=1, DTR=1, rock-stable across 125k samples taken
+        # DURING reads -> auto-direction transceiver, RTS is an idle park, NOT a per-TX DE
+        # toggle). Line-state parity with stock; never gates direction. Skipped when the
+        # hardware-RS485 path above already owns RTS (rts_on_send is not None).
+        if self.rts_on_send is not None:
             return
-        if data:
-            self.rx_buf += data
-            self._parse(eventtime)
+        try:
+            fcntl.ioctl(fd, TIOCMBIS, struct.pack("I", TIOCM_RTS | TIOCM_DTR))
+        except (OSError, IOError) as e:
+            logging.info("Serialhdl_485: modem-line park (TIOCMBIS) failed (%s)", e)
 
-    def _parse(self, eventtime):
+    # ---- rx path (DEDICATED READER THREAD) ----
+    def _bg_thread(self, fd, wake_r, epoch):
+        # Runs on the READER THREAD. fd / wake_r / epoch are passed in (snapshotted at start) so
+        # the reader never reads a reactor-side rebind. Touches ONLY: the captured fd (read side),
+        # self._reader_run, self.rx_buf (private accumulator it ALLOCATES here), the framing in
+        # _parse, the _inflight counter (under its lock), and the thread-safe
+        # reactor.register_async_callback hand-off. It NEVER touches the pending registry,
+        # completions, _tx_echo, response_cbs, or bus_lock.
+        #
+        # Wait primitive is select([fd, wake_r], timeout): the self-pipe wake_r makes a clean stop
+        # return in microseconds (no dependency on tty bytes arriving and no closing the tty fd
+        # under the syscall); SELECT_TIMEOUT is only a backstop tick. The outer try/except makes
+        # any parser bug LOUD; the finally signals _reader_done and, if this was NOT a commanded
+        # stop, marshals a transport-fault to the reactor so a self-exit doesn't leave a silently
+        # dead bus that parks every future send for its full timeout.
+        self.rx_buf = bytearray()            # reader-OWNED for the whole thread lifetime
+        eof_run = 0
+        clean_stop = False
+        try:
+            while self._reader_run.is_set():
+                try:
+                    rlist, _, _ = select.select([fd, wake_r], [], [], SELECT_TIMEOUT)
+                except (OSError, ValueError):
+                    # fd closed under us (ValueError: negative/closed fd) or EBADF from select.
+                    break
+                if wake_r in rlist:
+                    # Stop signal: drain the pipe and let the run-flag check end the loop.
+                    try:
+                        os.read(wake_r, 64)
+                    except OSError:
+                        pass
+                    if not self._reader_run.is_set():
+                        clean_stop = True
+                        break
+                if fd not in rlist:
+                    continue                 # timeout tick / wake-only -> re-check run flag, loop
+                try:
+                    data = os.read(fd, READ_CHUNK)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        continue             # spurious readable / signal -> retry
+                    if e.errno == errno.EBADF:
+                        break                # fd was closed -> exit
+                    logging.exception("serial_485: reader os.read failed")
+                    break
+                if not data:
+                    # Zero-byte read. PARITY: the old reactor _handle_readable returned on this
+                    # and was re-invoked on the next readable event, so a TRANSIENT zero-read
+                    # self-recovered. A bare break would permanently kill RX on a momentary tty
+                    # glitch -> dark bus until a physical power-cycle (this Hi can't soft-restart).
+                    # So tolerate a short run of zero-reads and only declare a real EOF after
+                    # MAX_EOF_RUN consecutive ones. select keeps returning fd readable on a true
+                    # hangup, so this bounds the spin while still self-healing a blip.
+                    eof_run += 1
+                    if eof_run >= MAX_EOF_RUN:
+                        logging.warning("serial_485: reader got persistent EOF on %s; exiting",
+                                        self.port)
+                        break
+                    continue
+                eof_run = 0
+                # Accumulate + frame on the reader thread. _parse hands each COMPLETE frame to
+                # the reactor (it does NOT dispatch here).
+                self.rx_buf += data
+                self._parse(epoch)
+        except Exception:
+            # Last-resort net: a parser bug must not vanish silently and leave a dead bus.
+            logging.exception("serial_485: reader thread crashed")
+        finally:
+            self._reader_done.set()
+            # If the loop ended for any reason OTHER than a commanded stop (EOF, EBADF, select
+            # error, parser crash) while the run flag was still set, the RX path is now dead for
+            # the rest of the session. Surface it to the reactor thread-safely instead of dying
+            # quietly: _on_reader_died sets shutdown + drains parked waiters so send_with_response
+            # returns None immediately rather than parking every call for its full timeout x retry.
+            if not clean_stop and self._reader_run.is_set():
+                try:
+                    self.reactor.register_async_callback(self._on_reader_died)
+                except Exception:
+                    logging.exception("serial_485: failed to marshal reader-died fault")
+
+    def _on_reader_died(self, eventtime):
+        # REACTOR THREAD (via register_async_callback). The reader self-exited unexpectedly
+        # (transport fault, not a commanded disconnect). Mark the bus down so send_with_response
+        # stops parking every call, wake every parked waiter with None, and log loudly. We do NOT
+        # call printer.invoke_shutdown(): a soft shutdown on this Hi trips the key298 MCU crash,
+        # so a noisy-but-alive klippy is safer than forcing the exact teardown that bricks it.
+        # The human sees the error and can power-cycle deliberately.
+        logging.error("serial_485: RX reader thread exited unexpectedly; "
+                      "RS485 bus is DOWN (sends will return None). Power-cycle to recover.")
+        self.shutdown = True
+        buckets, self.pending = self.pending, {}
+        for waiters in buckets.values():
+            for w in waiters:
+                comp = w["comp"]
+                if comp is not None and not comp.test():
+                    try:
+                        comp.complete(None)
+                    except Exception:
+                        logging.exception("serial_485: error aborting pending on reader death")
+
+    def _parse(self, epoch):
+        # READER THREAD. Frame-extraction loop over self.rx_buf (reader-thread-private): find
+        # 0xF7, need head+addr+len (3 bytes), frame_len = 3 + buf[2], wait for the remainder,
+        # slice a fully-owned `bytes` frame (NOT a view aliasing rx_buf), and marshal it to the
+        # reactor via reactor.register_async_callback(functools.partial(self._dispatch, frame,
+        # epoch)) so _dispatch runs ONCE on the reactor thread.
+        #
+        # TWO reader-side filters protect the reactor's async queue from an unbounded flood
+        # (a babbling/chattering device, or the boot motor_init bad-CRC burst):
+        #   (1) CRC pre-check HERE (crc8 is a documented pure function, safe on either thread):
+        #       drop bad-CRC frames before the hand-off so the dominant flood source (the bad-CRC
+        #       burst) never reaches the reactor queue at all. The echo guard MUST stay on the
+        #       reactor (it touches _tx_echo), so a good-CRC echo still rides through to _dispatch.
+        #   (2) an in-flight cap (_inflight vs MAX_INFLIGHT): even a stream of well-formed frames
+        #       cannot grow the reactor's queue+wake-pipe without bound; excess frames are dropped
+        #       with a rate-limited warning. _dispatch decrements _inflight on the reactor thread.
         buf = self.rx_buf
         while True:
             i = buf.find(PACK_HEAD)
             if i < 0:
                 del buf[:]
-                return
+                break
             if i:
                 del buf[:i]                  # drop noise before the header
             if len(buf) < 3:
-                return                       # need head, addr, len
+                break                        # need head, addr, len
             frame_len = 3 + buf[2]           # head + addr + len + (len bytes: status..crc)
             if len(buf) < frame_len:
-                return                       # wait for the remainder
-            frame = bytes(buf[:frame_len])
+                break                        # wait for the remainder
+            frame = bytes(buf[:frame_len])   # fully-owned, does not alias the live rx_buf
             del buf[:frame_len]
-            self._dispatch(frame, eventtime)
+            # (1) Reader-side CRC pre-filter: drop bad-CRC frames before queuing. Identical check
+            # to _dispatch's bad-CRC guard (crc8 over frame[2:-1] vs frame[-1]); keeps the reactor
+            # from ever seeing the boot bad-CRC flood. Good-CRC echoes still pass (echo guard is
+            # reactor-side). Short/garbage frames (<4) fall through to _dispatch as before.
+            if len(frame) >= 4 and crc8(frame[2:-1]) != frame[-1]:
+                continue
+            # (2) In-flight backpressure: bound the number of _dispatch callbacks queued to the
+            # reactor. Increment under the lock; if over the cap, DROP the frame (a since-dead or
+            # babbling device can't grow the reactor queue without bound) and rate-limit the log.
+            with self._inflight_lock:
+                if self._inflight >= MAX_INFLIGHT:
+                    over = True
+                else:
+                    self._inflight += 1
+                    over = False
+            if over:
+                if (self._inflight & 0x3F) == 0:
+                    logging.warning("serial_485: in-flight cap (%d) hit, dropping frames",
+                                    MAX_INFLIGHT)
+                continue
+            # Thread-safe hand-off: register_async_callback queues + wakes the reactor pipe and
+            # runs callback(eventtime) exactly once on the reactor thread. The partial expands to
+            # self._dispatch(frame, epoch, eventtime), matching _dispatch(self, frame, epoch,
+            # eventtime). epoch lets _dispatch drop frames queued by a since-superseded reader.
+            self.reactor.register_async_callback(
+                functools.partial(self._dispatch, frame, epoch))
+        # Cap the accumulator so a stream of garbage (a lost framing byte / line noise) can't
+        # grow memory without bound; keep only a trailing window to re-sync on the next 0xF7.
+        if len(buf) > MAX_RXBUF:
+            logging.warning("serial_485: rxbuf overflow (%d), resyncing", len(buf))
+            del buf[:-256]
 
-    def _dispatch(self, frame, eventtime):
-        # frame = [head, addr, len, status, func, *data, crc]
+    def _dispatch(self, frame, epoch, eventtime):
+        # REACTOR THREAD (invoked via register_async_callback). All three guards (echo /
+        # bad-CRC / correlation) stay here so _tx_echo, the pending registry and the completions
+        # remain single-threaded on the reactor. frame = [head, addr, len, status, func, *data, crc]
+        #
+        # In-flight accounting: this frame was counted into _inflight by the reader before it was
+        # queued; decrement it now (under the lock) on EVERY return path. Done first so an early
+        # return below can't leak the counter.
+        with self._inflight_lock:
+            if self._inflight > 0:
+                self._inflight -= 1
+        # EPOCH guard: drop a frame queued by a reader that has since been superseded (a
+        # disconnect/reconnect bumped _reader_epoch). Such a stale callback would otherwise act on
+        # a torn-down / re-armed registry. On the normal path epoch == self._reader_epoch.
+        if epoch != self._reader_epoch:
+            return
+        # Half-duplex echo guard (COUNT-BASED): the Hi hears its own TX back FIRST. _tx_echo holds
+        # the last frame written and _tx_echo_owed how many identical copies are still owed an
+        # echo-drop (the identical-frame retry path can owe more than one). Drop one owed echo per
+        # match. This swallows a STALE queued echo from a prior attempt without disarming the live
+        # send's guard, so attempt 2's real reply is never mis-completed with its own echo bytes.
+        if self._tx_echo is not None and frame == self._tx_echo and self._tx_echo_owed > 0:
+            self._tx_echo_owed -= 1
+            if self._tx_echo_owed == 0:
+                self._tx_echo = None
+            return
         if len(frame) >= 4 and crc8(frame[2:-1]) != frame[-1]:
-            logging.warning("Serialhdl_485: bad CRC, frame=%s", frame.hex())
-            # deliver anyway; flag mismatches for tuning rather than silently dropping
+            # Bad CRC = a line-turnaround glitch or a clipped echo, NOT a real reply: the wire tap
+            # proved good replies are ALWAYS CRC-valid. Drop it -- never hand corrupted bytes to a
+            # waiter. (Delivering bad-CRC frames "anyway" was the open path's 25%+bad-CRC symptom.)
+            logging.warning("Serialhdl_485: bad CRC dropped, frame=%s", frame.hex())
+            return
         addr = frame[1] if len(frame) >= 2 else None     # device address (echoed by the slave)
         func = frame[4] if len(frame) >= 5 else None      # command / function code echo
-        # FIX #2 (response correlation): a waiter only accepts the frame whose (addr, cmd)
-        # matches what it sent. On the shared half-duplex /dev/ttyS5 (motors 0x81-0x84,
-        # CFS 0x01-0x04, steer 0x41) the old "first frame wins" path let a frame from the
-        # WRONG device satisfy the wrong waiter. The binary keys on the
-        # (notifications_addr, notifications_cmd) 2-tuple for exactly this reason.
-        if self.pending is not None and not self.pending.test():
-            want_addr, want_cmd = self.pending_match or (None, None)
-            addr_ok = want_addr is None or want_addr == addr
-            cmd_ok = want_cmd is None or want_cmd == func
-            if addr_ok and cmd_ok:
-                comp, self.pending = self.pending, None
-                self.pending_match = None
-                comp.complete(frame)
-                return
-            # Not ours: do NOT consume the waiter's completion. Fall through so a registered
-            # response callback can still see it; otherwise it is dropped (correct on a
-            # multi-drop bus where another device's reply must not unblock this waiter).
+        # FIX #2 / M-MC1 (response correlation): a waiter only accepts the frame whose
+        # (addr, cmd) matches what it sent. On the shared half-duplex /dev/ttyS5 (motors
+        # 0x81-0x84, CFS 0x01-0x04, steer 0x41) the old "first frame wins" path let a frame
+        # from the WRONG device satisfy the wrong waiter. The binary keys on the
+        # (notifications_addr, notifications_cmd) 2-tuple for exactly this reason. The registry
+        # holds a FIFO deque of waiters per (addr, cmd), so the OLDEST waiter for this exact
+        # (addr, cmd) gets this reply; a wildcard waiter (None addr/cmd) is only consulted if
+        # no exact waiter is registered, so a specific waiter always wins its own reply.
+        if self._deliver_to_waiter(frame, addr, func):
+            return
+        # Not ours (no matching waiter): fall through so a registered response callback can
+        # still see it; otherwise it is dropped (correct on a multi-drop bus where another
+        # device's reply must not unblock an unrelated waiter).
         for (want_addr, want_func), cb in self.response_cbs:
             if (want_addr is None or want_addr == addr) and \
                (want_func is None or want_func == func):
@@ -228,7 +639,49 @@ class Serialhdl_485:
                 except Exception:
                     logging.exception("serial_485: response callback error")
 
-    # ---- tx path ----
+    # ---- pending-waiter registry (M-MC1) ---- [REACTOR THREAD ONLY]
+    def _register_waiter(self, comp, match):
+        # match = (addr|None, cmd|None). Append a waiter record to its (addr, cmd) bucket's
+        # FIFO deque so multiple outstanding waiters (box + motor_control + steer) coexist and
+        # are served oldest-first. Returns the record so the caller can deregister it exactly.
+        waiter = {"id": next(self._waiter_seq), "comp": comp, "match": match}
+        self.pending.setdefault(match, collections.deque()).append(waiter)
+        return waiter
+
+    def _unregister_waiter(self, waiter):
+        # Idempotent removal (the waiter may already have been consumed by _deliver_to_waiter
+        # or drained by quiesce). Drops the bucket once empty so the dict does not grow.
+        bucket = self.pending.get(waiter["match"])
+        if bucket is None:
+            return
+        try:
+            bucket.remove(waiter)
+        except ValueError:
+            pass
+        if not bucket:
+            self.pending.pop(waiter["match"], None)
+
+    def _deliver_to_waiter(self, frame, addr, func):
+        # Route an incoming frame to the OLDEST live waiter that asked for this exact
+        # (addr, cmd); fall back to a wildcard waiter only if no exact one is registered, so a
+        # specific waiter always wins its own reply. Returns True if a waiter was completed.
+        for key in ((addr, func), (addr, None), (None, func), (None, None)):
+            bucket = self.pending.get(key)
+            if not bucket:
+                continue
+            while bucket:
+                waiter = bucket.popleft()
+                comp = waiter["comp"]
+                if comp is not None and not comp.test():
+                    if not bucket:
+                        self.pending.pop(key, None)
+                    comp.complete(frame)
+                    return True
+                # comp already completed/aborted (e.g. timed out): skip it and try the next.
+            self.pending.pop(key, None)
+        return False
+
+    # ---- tx path ---- [REACTOR THREAD]
     def _build_frame(self, data_send):
         # data_send = bytes([addr, len, status, func, *data])  (no head, no crc)
         ds = bytes(data_send)
@@ -238,8 +691,39 @@ class Serialhdl_485:
         if self.fd is None:
             logging.warning("serial_485: send before connect")
             return
+        frame = self._build_frame(data_send)
+        # Half-duplex 2-wire bus + auto-direction transceiver: the UART hears its OWN frame back
+        # (echo) before the slave replies. The echo carries the same (addr, func) as the request,
+        # i.e. the waiter's exact match key, so without a guard _dispatch would complete the
+        # waiter with the echo (the request's data) instead of the slave's reply. Record the
+        # exact bytes so _dispatch can drop the echo once. (2026-06-27 wire tap: the bus is 100%
+        # CRC-clean -- the corruption was always the echo, never the wire.)
+        #
+        # RX-THREAD NOTE: _tx_echo is set here on the reactor thread and read+cleared in
+        # _dispatch, which ALSO runs on the reactor thread (via register_async_callback). The
+        # reader thread never reads _tx_echo, so this assignment is race-free. The echo frame is
+        # parsed off the wire by the reader thread, marshalled to the reactor, and the
+        # echo-compare happens on the reactor -- no cross-thread write/read on _tx_echo.
+        #
+        # COUNT-BASED arming: if we are re-sending the byte-IDENTICAL frame (the retry path), we
+        # are now owed ONE MORE echo-drop rather than overwriting the single slot -- otherwise a
+        # stale queued echo from the previous attempt could disarm this attempt's guard and let
+        # its own echo be mis-delivered as the reply. A different frame resets the owed count to 1.
+        if self._tx_echo == frame:
+            self._tx_echo_owed += 1
+        else:
+            self._tx_echo = frame
+            self._tx_echo_owed = 1
         try:
-            os.write(self.fd, self._build_frame(data_send))
+            os.write(self.fd, frame)
+            # Half-duplex turnaround (2026-06-29): block until the UART has FULLY shifted out the
+            # frame so the auto-direction transceiver releases the line BEFORE the slave answers.
+            # os.write returns while the TX FIFO is still draining (line still driven); a wire tap
+            # proved Y (0x82, the RMA'd servo) receives the request on the bus but stays silent --
+            # it senses a busy line and never replies -- while it answers stock's chelper (which
+            # drains TX) 100%. tcdrain costs ~300us for a 7-byte frame at 230400, on the reactor
+            # thread; the reader thread (separate fd consumer) is unaffected.
+            termios.tcdrain(self.fd)
         except OSError:
             logging.exception("serial_485: write error")
 
@@ -249,7 +733,13 @@ class Serialhdl_485:
             # tearing the bus down.
             return None
         timeout = timeout or TIMEOUT_MAX
-        tries = 3 if retry else 1
+        # 2026-06-28: 5 attempts (4 retries) when retry is set, to match the stock .so's send
+        # budget. The stock capture shows the FOC servo missing the first attempt on the MAJORITY
+        # of motor frames and the reply landing on the 2nd-4th try (its "retries = 4..0" countdown);
+        # the prior tries=3 under-retried exactly the frames the wire shows needing the full budget.
+        # Mirrors [motor_control] retries: 4 in motor_control.cfg. A no-reply broadcast passes
+        # retry=False -> tries=1, so a wake/poke is still single-shot.
+        tries = 5 if retry else 1
         # FIX #2: the response-match key for THIS request. data_send is
         # [addr, len, status, func, *data] (no head/crc), so the device address is byte 0 and
         # the command/func is byte 3. The slave echoes addr in frame[1] and func in frame[4];
@@ -260,18 +750,25 @@ class Serialhdl_485:
         # M3: half-duplex mutual exclusion via the greenlet-aware reactor.mutex(). Only one
         # transaction holds the bus at a time; a second greenlet (e.g. a steer heartbeat and
         # a CFS gcode) parks in the lock and is woken FIFO when the first releases, instead of
-        # both racing past a TOCTOU bool and clobbering self.pending.
+        # both racing past a TOCTOU bool. M-MC1: each attempt registers its completion in the
+        # (addr, cmd) registry and deregisters it (idempotently) once the wait returns, so a
+        # late reply cannot satisfy a since-timed-out waiter and an unrelated device's reply
+        # cannot unblock this one.
+        #
+        # RX-THREAD: comp.wait() parks THIS greenlet until the reader thread parses the reply,
+        # marshals it to the reactor, and _dispatch -> _deliver_to_waiter -> comp.complete runs
+        # on the reactor. The reply is now pulled off the UART the instant it lands (no longer
+        # waiting for the reactor to service a registered fd), which is the whole point of the
+        # refactor.
         with self.bus_lock:
             if self.shutdown:
                 return None
             for n in range(tries):
                 comp = self.reactor.completion()
-                self.pending = comp
-                self.pending_match = match
+                waiter = self._register_waiter(comp, match)
                 self.send(data_send)
                 res = comp.wait(self.reactor.monotonic() + timeout, None)
-                self.pending = None
-                self.pending_match = None
+                self._unregister_waiter(waiter)
                 if res is not None:
                     return res
                 if self.shutdown:
@@ -322,7 +819,9 @@ class Serial_485_Wrapper:
 
     def _firmware_restart(self):
         # On FIRMWARE_RESTART, abort in-flight traffic and re-arm the bus so the next
-        # connect starts clean. Must not raise.
+        # connect starts clean. Must not raise. RX-THREAD: quiesce leaves the reader thread and
+        # the fd alive, so re-arming (shutdown=False) resumes on the SAME live reader without a
+        # reopen -- the reader was never stopped.
         try:
             self.hdl.quiesce()
             self.hdl.shutdown = False
