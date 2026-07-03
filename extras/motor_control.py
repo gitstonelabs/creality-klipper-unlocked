@@ -189,7 +189,12 @@ PARAM_MAP = {
     0xdf: 'zazen_param_zazen_gain_cur_ki',
 }
 INT_PARAMS = frozenset({0x0c, 0x42, 0x43, 0x5e, 0x6e, 0x7a, 0x80, 0xad, 0xc8, 0xcc, 0xd9})  # int16
-NAME_TO_IDX = {v: k for k, v in PARAM_MAP.items()}
+# CASE FIX (2026-07-03): Klipper's configparser lowercases option names, so the seven mixed-case
+# PARAM_MAP names (0x0d param_stall_cur_A, 0x29/0x2a/0x2b R/L/Ke, 0x7b I_max, 0xb3/0xb4 peak/
+# continuous current) were UNREACHABLE through a case-sensitive lookup -- the open sweep attempted
+# 45 params where stock sweeps 52 (wire-proven: the 2026-07-02 stock LA cold boot reads all 52
+# per servo, including every mixed-case index). Key the map lowercase; lookups lower their input.
+NAME_TO_IDX = {v.lower(): k for k, v in PARAM_MAP.items()}
 
 AXES = ('x', 'y', 'z', 'z1', 'e')   # NUM order: x=1(0x81) y=2(0x82) ...
 
@@ -478,7 +483,13 @@ class Motor_Control:
         if timeout is None:
             timeout = _to_s(TIMEOUT_LONG_TIME_MS)    # confirmed: commit is a longer op
         resp = self._send(addr, FUNC_PARAM, [PARAM_APPLY], timeout=timeout, retry=True)
-        return bool(resp and len(resp) >= 6 and resp[1] == addr and resp[5] == 0x01)
+        # ACK TIGHTENED (2026-07-03, finish-line review): the old check accepted ANY (addr, 0x06)
+        # frame whose resp[5] happened to be 0x01 -- with ~430 dead frames per lossy sweep, a late
+        # int16 read/write echo (e.g. 0xad protect_en=1) could be mis-credited as the commit ack.
+        # Require the exact stock ack shape f7 <addr> 04 00 06 01 <crc>: len byte 0x04, func 0x06,
+        # ack data 0x01 (wire-confirmed 2026-07-02 stock LA: X 62.8582, Y 64.2893).
+        return bool(resp and len(resp) >= 7 and resp[1] == addr and resp[2] == 0x04
+                    and resp[4] == FUNC_PARAM and resp[5] == 0x01)
 
     @staticmethod
     def f32(value):                            # float -> 4 LE bytes
@@ -509,7 +520,7 @@ class Motor_Control:
         return None
 
     # ---- cutter-cal bus primitives (func 0x11 stall-mode arm, protection poll) ----
-    def set_stall_mode(self, addr, mode):
+    def set_stall_mode(self, addr, mode, retry=False, timeout=None):
         """Set the FOC servo's stall-detect mode over 485 (func 0x11, data [mode]); echo-verified.
 
         VALUE SEMANTICS (RE-CORRECTED 2026-06-30 against the fresh byte-identical stock
@@ -529,9 +540,18 @@ class Motor_Control:
         The device echoes the requested mode byte back; we treat the echo as the ack.
 
         Returns True iff the servo echoed back the requested mode byte (stock echo-verify
-        semantics, decode doc section 4 strings); False otherwise."""
+        semantics, decode doc section 4 strings); False otherwise.
+
+        SINGLE-SHOT DEFAULT (2026-07-03, B1 A2 + LA-backed): stock dispatches EVERY 0x11 frame
+        single-shot and the servo echoes in 105-230 us (la-stock-07-03 captures 02/03/05: 12/12
+        exchanges, zero retries, zero misses; the OPEN arm is also echoed on the wire in ~200 us,
+        la-openstack-20260702 cutcal/cutcal2). The old retry=True x 2.0 s produced an 8 s line-hold
+        per missed echo -- the exact retry-hammer B1_FIX_DESIGN forbids. Callers that genuinely
+        want the transport retry can pass retry=True."""
+        if timeout is None:
+            timeout = _to_s(TIMEOUT_SHORT_TIME_MS)   # stock give-up is ~53 ms; 50 ms class
         resp = self._send(addr, FUNC_STALL, [mode & 0xFF],
-                          timeout=_to_s(TIMEOUT_LONG_TIME_MS), retry=True)
+                          timeout=timeout, retry=retry)
         if resp and len(resp) >= 6 and resp[1] == addr and resp[4] == FUNC_STALL:
             echo = resp[5]
             ok = (echo == (mode & 0xFF))
@@ -726,15 +746,21 @@ class Motor_Control:
             return
         written = 0
         skipped = 0
+        unmapped = []      # cfg options with no PARAM_MAP index (should be empty after the case fix)
+        read_miss = []     # idx whose gating read got no reply (we still write the cfg value)
+        write_fail = []    # idx whose write got no reply -> param state UNCONFIRMED on the servo
         for opt, want in m['params'].items():
             base = opt.split('_', 1)[1] if (opt.startswith('x_') or opt.startswith('y_')) else opt
-            idx = NAME_TO_IDX.get(base)
+            idx = NAME_TO_IDX.get(base.lower())
             if idx is None:
+                unmapped.append(base)
                 continue
             is_int = idx in INT_PARAMS
             # READ current (retry-backed now); pace before the read.
             self._settle()
             cur = self._decode_param(self.read_param(m['addr'], idx), is_int)
+            if cur is None:
+                read_miss.append(idx)
             if cur is not None and abs(float(cur) - float(want)) <= max(1e-3, abs(float(want)) * 0.01):
                 skipped += 1
                 continue                                  # already at desired value -> skip (like stock)
@@ -743,6 +769,8 @@ class Motor_Control:
             self._settle()
             if self.write_param(m['addr'], idx, val_b) is not None:
                 written += 1
+            else:
+                write_fail.append(idx)
         # APPLY WITH BOUNDED RETRY (B1, 2026-06-30, STOCK_DECODE_FIX_PLAN RANK 3 point 3): stock's
         # func 0x06 sub-0x03 apply commits the swept params; the reply f7 <addr> 04 00 06 01 <crc>
         # (resp[5]==0x01) is the commit-success ack. A swept-but-UNAPPLIED servo silently keeps its
@@ -760,8 +788,24 @@ class Motor_Control:
             logging.warning("motor_control: %s (0x%02x) apply commit not acked "
                             "(attempt %d/%d) -- retrying", m['name'], m['addr'],
                             att + 1, APPLY_RETRIES)
-        logging.info("motor_control: %s (0x%02x) re-pushed %d changed FOC params (%d already-ok) + "
-                     "apply=%s", m['name'], m['addr'], written, skipped, applied)
+        # SWEEP ACCOUNTING (2026-07-03, finish-line review G2): the old summary line hid a mostly-
+        # dead sweep behind "re-pushed N + apply=True" (2026-07-01 boot: 42 params failed BOTH the
+        # read and the write yet the log read as success). Every non-confirmed param is now named.
+        total = len(m['params'])
+        confirmed = written + skipped
+        logging.info("motor_control: %s (0x%02x) FOC sweep: %d cfg params -> %d verified-ok, "
+                     "%d written, %d read-miss, %d write-fail, %d unmapped, apply=%s",
+                     m['name'], m['addr'], total, skipped, written,
+                     len(read_miss), len(write_fail), len(unmapped), applied)
+        if write_fail or (confirmed < total - len(unmapped)):
+            logging.warning("motor_control: %s (0x%02x) FOC sweep UNCONFIRMED for %d of %d params "
+                            "(write-fail idx: %s; read-miss idx: %s)%s -- the servo may be running "
+                            "a PARTIAL tune; do not trust the sweep until these are zero",
+                            m['name'], m['addr'], total - len(unmapped) - confirmed,
+                            total - len(unmapped),
+                            ' '.join('0x%02x' % i for i in write_fail) or '-',
+                            ' '.join('0x%02x' % i for i in read_miss) or '-',
+                            (' (unmapped cfg options: %s)' % ','.join(unmapped)) if unmapped else '')
         if not applied:
             logging.warning("motor_control: %s (0x%02x) FOC apply UNCOMMITTED after %d attempts -- "
                             "servo keeps its previously-flashed tune", m['name'], m['addr'],
@@ -775,11 +819,36 @@ class Motor_Control:
                           % (num, ('0x%02x' % a) if a is not None else 'NO RESPONSE'))
 
     def cmd_MOTOR_STALL_MODE(self, gcmd):
-        # Real func = 0x11, data [1=enter / 2=exit] (CONFIRMED). We home X on the physical PC7
-        # endstop, so we deliberately do NOT put the servo into closed-loop stall mode -> no-op.
-        # This keeps homing on the real endstop and sidesteps the stall-endstop bool bug in homing.py.
-        logging.info("MOTOR_STALL_MODE DATA=%s (open: no-op by design; real func 0x11, PC7 homing)",
-                     gcmd.get_int('DATA', 2))
+        # REAL 0x11 FRAMES (2026-07-03, wire-backed; was a deliberate no-op). Stock's G28 sends
+        # stall arm `11 01` to X then Y (~19 ms apart) at homing start and disarm `11 02` X then Y
+        # (~46 ms apart) at homing end, each echoed by the servo in 105-230 us (la-stock-07-03
+        # captures 02 + 05; also every klippy fullsweep G28). The old no-op removed this whole
+        # stock frame class (finish-line review H6), and stock NEVER fires the cutter-cal `11 03`
+        # as the boot's first 0x11 traffic -- restoring the G28 cycle is both wire parity and the
+        # test of the suspected firmware ordering gate on func 0x11.
+        #
+        # SEPARABLE-BY-DESIGN: we send the stock frames but keep homing on the physical endstops
+        # (no stall endstop is registered, so the homing.py stall-endstop bool bug stays
+        # sidestepped). Single-shot per stock discipline; a missing echo is LOGGED, never raised:
+        # homing must not abort because a servo echo was lost (stock does not gate on it either).
+        mode = gcmd.get_int('DATA', 2)
+        if mode not in (1, 2, 3):
+            # Tolerate-and-log, never raise: this fires inside the G28 macro chain, and aborting a
+            # homing move over a stray DATA value would be worse than skipping the wire frames
+            # (the old no-op accepted anything).
+            logging.warning("MOTOR_STALL_MODE DATA=%d not a stock mode (1/2/3) -> no frames", mode)
+            return
+        if not self.present:
+            logging.info("MOTOR_STALL_MODE DATA=%d: no RS485 motors present -> no frames", mode)
+            return
+        results = []
+        for i, m in enumerate(self.present):
+            if i:
+                # stock inter-motor gap: ~19 ms on the arm, ~46 ms on the disarm; one settle tick
+                self._settle()
+            ok = self.set_stall_mode(m['addr'], mode)     # single-shot, 50 ms class timeout
+            results.append("%s(0x%02x)=%s" % (m['name'], m['addr'], "ok" if ok else "NO-ECHO"))
+        logging.info("MOTOR_STALL_MODE DATA=%d -> %s", mode, " ".join(results))
 
     def cmd_MOTOR_CHECK_PROTECTION_AFTER_HOME(self, gcmd):
         # Real protection read (func 0x0C [0x0B]) for motors PRESENT on RS485; absent motors (the
@@ -920,7 +989,11 @@ class Motor_Control:
             #    paused long enough to drop the CFS offline; bus_owned is cleared in a finally.
             self.bus_owned = True
             try:
-                armed = self.set_stall_mode(x_addr, 0x03)
+                # RETRY CUSHION (2026-07-03 review M1): the arm is echo-critical (no echo = abort),
+                # so keep the transport retry until the RX fix is hardware-proven -- but on the new
+                # 50 ms class timeout that is 5 tries in ~250 ms, not the old 5 x 2 s line-hold.
+                # Stock is single-shot (LA-proven); drop retry=True here once the sweep runs clean.
+                armed = self.set_stall_mode(x_addr, 0x03, retry=True)
             finally:
                 self.bus_owned = False
             if not armed:
@@ -995,7 +1068,9 @@ class Motor_Control:
             # Quiesce the scan for the exit echo too (same reason as the arm); cleared right after.
             self.bus_owned = True
             try:
-                self.set_stall_mode(x_addr, 0x02)
+                # Same bounded retry cushion as the arm (review M1): the exit must not leave X
+                # armed, and 5 x 50 ms is cheap insurance until the RX fix is hardware-proven.
+                self.set_stall_mode(x_addr, 0x02, retry=True)
             except Exception:
                 logging.exception("MOTOR_CHECK_CUT_POS: failed exit stall mode 0x02 on X")
             finally:

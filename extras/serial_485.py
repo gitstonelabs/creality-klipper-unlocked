@@ -122,11 +122,28 @@
 #               -> _deliver returns False -> response_cbs fan-out or drop, which is fine).
 #           Public API and all return types UNCHANGED.
 #
+# CHANGELOG (2026-07-03, RX-loss fix, logic-analyzer-backed):
+#   RX-RESYNC  The 2026-07-02/03 LA sessions (captures/la-openstack-20260702 +
+#           la-stock-07-03-2026-1250am) PROVED the servos answer on the wire (cut-cal 0x11 03
+#           arm echoed in ~170-200us on the OPEN build; stock sweep 104/104) while this host
+#           logged recv:None -- the loss is in THIS parser. Two defects fixed in _parse:
+#           (1) LEN SANITY: a corrupted len byte (clipped TX echo) made the parser wait for up
+#               to 258 phantom bytes, accumulating the real reply + following frames into one
+#               mega-frame that was then discarded -- the boot-sweep ~98%-loss cascade. buf[2]
+#               outside [3, MAX_FRAME_DATA=0x30] now rejects the header and resyncs at once.
+#           (2) RESYNC-INSIDE: a CRC-failed parse used to discard the WHOLE frame_len window
+#               (del buf[:frame_len]) -- a sheared echo swallowed the servo reply's 0xF7
+#               invisibly. Now only the header byte is consumed (del buf[:1]) and the window is
+#               re-scanned, so the reply parses on the next pass.
+#           Every reader-side discard is now COUNTED (_rx_crc_drops/_rx_len_rejects) and logged
+#           (first 200 verbatim, then every 50th) so a wire capture matches klippy.log 1:1;
+#           counters surfaced via get_status (Moonraker "serial_485 serial485" object).
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
 # gitStoneLabs
 
 import logging, os, termios, fcntl, struct, collections, itertools
-import threading, functools, select, errno
+import threading, functools, select, errno, time
 
 PACK_HEAD   = 0xF7
 CRC_POLY    = 0x07
@@ -136,6 +153,8 @@ SELECT_TIMEOUT = 0.5         # reader-loop wait period; backstop wake (self-pipe
 MAX_RXBUF   = 65536          # cap the reader's accumulator so line noise can't grow unbounded
 MAX_INFLIGHT = 256           # cap in-flight async _dispatch callbacks queued to the reactor
 MAX_EOF_RUN = 5              # consecutive zero-byte reads tolerated before declaring a real EOF
+MAX_FRAME_DATA = 0x30        # largest plausible len byte (biggest observed wire frame: 0x22 material
+                             # map); a bigger value in buf[2] is noise/corruption, never a real frame
 
 # Linux RS485 ioctl (drivers/tty): put the UART in hardware RS485 mode (RTS = DE).
 TIOCSRS485               = 0x542F
@@ -249,6 +268,47 @@ class Serialhdl_485:
         # never one drop + one mis-delivery. Both fields are reactor-only -> still no lock.
         self._tx_echo = None
         self._tx_echo_owed = 0
+        # RX-LOSS INSTRUMENTATION (2026-07-03, LA-capture-backed): the 2026-07-02/03 logic-analyzer
+        # sessions proved the servos ANSWER on the wire (cut-cal arm echoed in ~170-200us; stock
+        # sweep 100%) while this host logged recv:None -- the loss is in THIS rx path. These
+        # counters make every reader-side discard visible so a wire capture and klippy.log can be
+        # matched 1:1. READER-THREAD-OWNED writers (single writer); the reactor/get_status only
+        # reads them (benign int reads, no lock needed).
+        self._rx_crc_drops = 0        # frames discarded by the reader CRC pre-filter
+        self._rx_len_rejects = 0      # implausible len byte (buf[2] > MAX_FRAME_DATA or < 3)
+        self._rx_drop_logged = 0      # how many discards have been logged (log-flood cap)
+        self._rx_drop_last_log = 0.0  # wall-clock throttle for the steady-state log tail
+
+    def rx_stats(self):
+        return {'rx_crc_drops': self._rx_crc_drops,
+                'rx_len_rejects': self._rx_len_rejects}
+
+    @staticmethod
+    def _resync(buf):
+        # READER THREAD. Discard a rejected header and jump straight to the NEXT 0xF7 in ONE
+        # slice (reviewer F1: per-byte del buf[:1] was O(n) memmove per resync byte -> O(n^2)
+        # inside a garbage flood near MAX_RXBUF). Identical semantics: everything before the
+        # next candidate header is unparseable by definition (it contains no 0xF7).
+        nxt = buf.find(PACK_HEAD, 1)
+        if nxt < 0:
+            del buf[:]
+        else:
+            del buf[:nxt]
+
+    def _log_rx_drop(self, kind, frame_bytes):
+        # READER THREAD. Loud enough to diagnose (every drop early on), capped so a babbling
+        # device cannot flood klippy.log: first 200 drops verbatim, then every 50th, and
+        # (reviewer F2) never more than ~1 line/s in the steady-state tail.
+        self._rx_drop_logged += 1
+        total = self._rx_crc_drops + self._rx_len_rejects
+        if self._rx_drop_logged > 200:
+            now = time.monotonic()
+            if (self._rx_drop_logged % 50) != 0 or now - self._rx_drop_last_log < 1.0:
+                return
+            self._rx_drop_last_log = now
+        logging.warning("serial_485: RX %s-drop #%d (crc=%d len=%d) bytes=%s",
+                        kind, total, self._rx_crc_drops, self._rx_len_rejects,
+                        bytes(frame_bytes).hex())
 
     # ---- lifecycle ----
     def connect(self):
@@ -547,17 +607,34 @@ class Serialhdl_485:
                 del buf[:i]                  # drop noise before the header
             if len(buf) < 3:
                 break                        # need head, addr, len
+            # LEN SANITY (2026-07-03 RX-loss fix, LA-backed): a corrupted len byte (e.g. a clipped
+            # TX echo with a flipped bit) used to make the parser wait for up to 258 phantom bytes,
+            # accumulating the REAL reply (and subsequent frames) into one doomed mega-frame that
+            # was then silently discarded -- the ~98% sweep-loss cascade. No legit frame's len byte
+            # exceeds MAX_FRAME_DATA (biggest observed wire frame data-len is 0x22) or is below 3
+            # ([status, func] + crc). Reject the header and RESYNC from the very next byte.
+            if buf[2] < 3 or buf[2] > MAX_FRAME_DATA:
+                self._rx_len_rejects += 1
+                self._log_rx_drop("len", buf[:min(len(buf), 8)])
+                self._resync(buf)
+                continue
             frame_len = 3 + buf[2]           # head + addr + len + (len bytes: status..crc)
             if len(buf) < frame_len:
                 break                        # wait for the remainder
             frame = bytes(buf[:frame_len])   # fully-owned, does not alias the live rx_buf
-            del buf[:frame_len]
-            # (1) Reader-side CRC pre-filter: drop bad-CRC frames before queuing. Identical check
-            # to _dispatch's bad-CRC guard (crc8 over frame[2:-1] vs frame[-1]); keeps the reactor
-            # from ever seeing the boot bad-CRC flood. Good-CRC echoes still pass (echo guard is
-            # reactor-side). Short/garbage frames (<4) fall through to _dispatch as before.
+            # (1) Reader-side CRC pre-filter, now WITH resync-inside + accounting (2026-07-03).
+            # Identical check to _dispatch's bad-CRC guard (crc8 over frame[2:-1] vs frame[-1]).
+            # On failure we consume ONLY the header byte and re-scan INSIDE the failed window:
+            # a sheared/corrupted TX echo can no longer swallow the servo reply that follows it
+            # (the reply's own 0xF7 is found on the next pass and parses cleanly). Good-CRC echoes
+            # still pass to _dispatch (the echo guard is reactor-side). Every discard is counted
+            # and logged (capped) so a wire capture can be matched drop-for-drop.
             if len(frame) >= 4 and crc8(frame[2:-1]) != frame[-1]:
+                self._rx_crc_drops += 1
+                self._log_rx_drop("crc", frame)
+                self._resync(buf)
                 continue
+            del buf[:frame_len]
             # (2) In-flight backpressure: bound the number of _dispatch callbacks queued to the
             # reactor. Increment under the lock; if over the cap, DROP the frame (a since-dead or
             # babbling device can't grow the reactor queue without bound) and rate-limit the log.
@@ -871,6 +948,13 @@ class Serial_485_Wrapper:
 
     def remove_send_data(self, *args, **kwargs):
         logging.info("serial_485.remove_send_data (stub): args=%s kwargs=%s", args, kwargs)
+
+    def get_status(self, eventtime):
+        # RX-loss instrumentation (2026-07-03): surfaces the reader-side discard counters via
+        # Moonraker (printer objects -> "serial_485 serial485") so a bench session can read them
+        # without grepping klippy.log. Plain int reads of reader-thread-owned counters: race-free
+        # enough for telemetry.
+        return self.hdl.rx_stats()
 
 
 def load_config_prefix(config):

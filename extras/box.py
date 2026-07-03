@@ -1051,6 +1051,15 @@ class MultiColorMeterialBoxWrapper:
         # boot BOX_SET_PRE_LOADING calls and _connect_init collapse to ONE clean, un-interleaved run.
         self._preload_done = {}        # addr -> True once the full connect pre-load completed
         self._preload_inflight = {}    # addr -> True while the full pre-load sequence is running
+        # Same pre-ready-callable rationale (M2, 2026-07-03 review): cmd_BOX_SET_PRE_LOADING now
+        # also touches the probe-chain state, so default-init ALL of it here too; _handle_ready
+        # re-initializes the same fields (idempotent) when the probe chain actually arms.
+        self._probe_attempts = 0
+        self._connected = set()
+        self._polling_started = False
+        self._probe_gated = False
+        self._ui_probe_rearm_pending = False
+        self._motor_gate_deadline = None
 
         # Snapshot store for fan save/restore (BOX_SAVE_FAN/BOX_RESTORE_FAN).
         self._fan_snapshot = None
@@ -1154,6 +1163,10 @@ class MultiColorMeterialBoxWrapper:
         self._polling_started = False  # idle 0x0a poll chain armed once the first box connects
         self._probe_gated = False      # one-shot guard so the auto_addr:start path + the fallback
         #                                timer cannot both launch a probe chain.
+        self._ui_probe_rearm_pending = False  # H4 (2026-07-03): at most ONE probe re-arm may be
+        #                                pending from BOX_SET_PRE_LOADING; the touchscreen fires it
+        #                                4x at boot and each re-arm would otherwise register its own
+        #                                concurrent _deferred_probe timer (4 overlapping 12s probes).
         # BUS-OWNERSHIP GATE (B1, 2026-06-30): the motor probe (motor_control._do_ready_io) must own
         # the 0xF7 bus ALONE while it enumerates + configures the X/Y FOC servos -- our 0x01-0x04 0x0a
         # scan interleaving with the directed servo reads is what starved Y ("silent -> skipping").
@@ -1263,6 +1276,10 @@ class MultiColorMeterialBoxWrapper:
         # probe owns the bus, so our scan never interleaves with the directed servo reads. Re-arm a
         # short retry (NOT a busy-wait: returns to the reactor) and try again -- bounded by
         # _motor_bus_busy's own deadline, so a wedged motor probe can't gate the box forever.
+        # H4 latch (2026-07-03): this probe instance is now RUNNING; a new BOX_SET_PRE_LOADING
+        # re-arm request may latch again from here on. Cleared before the motor-busy deferral so
+        # the deferral's own re-registration is the single continuation.
+        self._ui_probe_rearm_pending = False
         if self._motor_bus_busy():
             self.reactor.register_callback(
                 self._deferred_probe,
@@ -1441,6 +1458,14 @@ class MultiColorMeterialBoxWrapper:
             logging.info("box(open): pre-load on 0x%02x skipped (already %s)", addr,
                          "done" if self._preload_done.get(addr) else "in flight")
             return None
+        # H4 belt-and-suspenders (2026-07-03): NO preload frames while the motor enumerate owns
+        # the bus, regardless of which caller reached this point. The 2026-07-01 boot proved a
+        # preload inside the motor window parks the servo reads for seconds. Callers all have
+        # their own deferral paths; refusing here is always safe (a later connect attempt retries).
+        if self._motor_bus_busy():
+            logging.info("box(open): pre-load on 0x%02x deferred -- motor enumerate owns the bus",
+                         addr)
+            return None
         self._preload_inflight[addr] = True
         hw = None
         try:
@@ -1501,14 +1526,24 @@ class MultiColorMeterialBoxWrapper:
                 if name in ("A", "B", "C", "D"):
                     mat_tokens[ord(name) - ord("A")] = tok.strip()
         # ---- remain bytes (0x03) -> per-channel byte over the bits set in slot_mask ----
+        # POSITIONAL FIX (2026-07-03): the wire reply is 4 bytes POSITIONAL with 0xff sentinels
+        # for not-selected slots (read_remain docstring: mask 0x01 -> RX '64 ff ff ff', slot A at
+        # INDEX 0). The old consuming loop indexed remain[ri] in mask-bit order, which mis-read
+        # masks 0x02/0x04/0x08 (it took slot A's 0xff sentinel for slot B, masked only by the
+        # 0xff skip below). Index positionally when the reply is the full 4 bytes; fall back to
+        # the compacted (one byte per selected slot) reading only for short replies. CAVEAT
+        # (review L2): a TRUNCATED positional reply can misattribute bytes on that fallback;
+        # the documented wire is always 4 positional bytes, so the fallback only sees shear.
         rem_bytes = {}
         if remain is not None:
-            ri = 0
-            for idx in range(4):
-                if slot_mask & (1 << idx):
+            sel = [idx for idx in range(4) if slot_mask & (1 << idx)]
+            if len(remain) >= 4:
+                for idx in sel:
+                    rem_bytes[idx] = remain[idx]
+            else:
+                for ri, idx in enumerate(sel):
                     if ri < len(remain):
                         rem_bytes[idx] = remain[ri]
-                    ri += 1
         # ---- merge into self.slots for every slot we have a signal for ----
         for idx in range(4):
             if not (slot_mask & (1 << idx)):
@@ -1875,7 +1910,25 @@ class MultiColorMeterialBoxWrapper:
         # collapse this into the boot single-owner no-op (the old bug: once _preload_done was set, a
         # panel slot-refresh did nothing on the bus). The boot single-owner guards still own the
         # ACTION=OPEN / argless boot path below.
+        # MOTOR-WINDOW + ENROLLMENT GATE (2026-07-03, H4 fix, verified 2x on the 2026-07-01
+        # capture): this handler was the ONE box bus entry point that ignored motor_control's
+        # bus_owned gate AND ran before the box's 0xA0 assign. The UI fires it at boot; on the
+        # 2026-07-01 cold boot it held the bus_lock 2.0 s + 5.0 s INSIDE the motor enumerate
+        # window and addressed 0x01 44 s BEFORE the assign (X's read parked 2.09 s, Y att1->att2
+        # split 5.4 s). STOCK received the SAME boot webhooks and emitted ZERO 0x01 frames
+        # pre-assign (fullsweep 47154/47322/47663 vs first box frame 48591) -- its phasing is
+        # enforced, not luck. So: no path below may touch the bus while the motor window is open
+        # OR before this box is enrolled/connected. A boot-time request simply defers to
+        # _connect_init, which owns the preload after the assign (the docstring's intent).
         if action is not None and str(action).strip().upper() == "RUN":
+            if a not in self._connected:
+                gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x ACTION=RUN -> box not connected/"
+                                  "enrolled yet; deferred to connect-init (no bus traffic)" % a)
+                return
+            if self._motor_bus_busy():
+                gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x ACTION=RUN -> motor enumerate owns "
+                                  "the bus; retry shortly (no bus traffic)" % a)
+                return
             slot_mask = self._slot_mask_from_gcmd(gcmd, default=0x0F)
             ok = self.action.set_pre_loading(a, slot_mask, 0x02, timeout=300.0)
             gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x ACTION=RUN slot=0x%02x -> per-slot re-arm "
@@ -1891,6 +1944,40 @@ class MultiColorMeterialBoxWrapper:
         if self._preload_inflight.get(a):
             gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x (ACTION=%s POWER_ON=%s) -> pre-load in "
                               "flight (no-op)" % (a, action, power_on))
+            return
+        # H4 GATE (2026-07-03): a boot-time UI call lands here (nothing pre-loaded yet). If the
+        # box is not yet enrolled/connected, _connect_init WILL run the preload right after the
+        # 0xA0 assign -- exactly stock's order (assign at 16:01:04.557, SET_PRE_LOADING 0x0d at
+        # 16:01:07.8 inside connect-init). Emitting frames now would address an unassigned 0x01
+        # inside the motor window (the 2026-07-01 failure). Defer with zero bus traffic.
+        if a not in self._connected:
+            # Recovery path preserved: if the boot probe already exhausted its retries (a box
+            # that woke late), re-arm ONE more deferred-probe round instead of emitting preload
+            # frames here. _deferred_probe defers on the motor window itself, runs the proper
+            # connect-init (assign-ordered) and its preload, and is idempotent for connected boxes.
+            # Re-arm ONLY when the probe chain is TERMINAL (retries exhausted): while the boot
+            # chain is still alive (attempts < max) it will connect the box on its own and its
+            # self-re-registrations must stay the single continuation -- a second timer would
+            # run overlapping 12 s get_box_state holds. The latch bounds the terminal case to
+            # one pending re-arm even if the touchscreen fires this gcode repeatedly;
+            # _deferred_probe clears the latch at entry.
+            if (self._probe_attempts >= self.PROBE_RETRY_MAX
+                    and not self._ui_probe_rearm_pending):
+                self._ui_probe_rearm_pending = True
+                self._probe_attempts = self.PROBE_RETRY_MAX - 1
+                self.reactor.register_callback(self._deferred_probe,
+                                               self.reactor.monotonic() + self.PROBE_RETRY_DELAY)
+                note = "re-armed the connect probe"
+            else:
+                note = "connect probe still active/pending"
+            gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x (ACTION=%s POWER_ON=%s) -> box not "
+                              "connected/enrolled yet; connect-init owns the pre-load after the "
+                              "address assign (%s, no direct bus traffic)"
+                              % (a, action, power_on, note))
+            return
+        if self._motor_bus_busy():
+            gcmd.respond_info("BOX_SET_PRE_LOADING 0x%02x (ACTION=%s POWER_ON=%s) -> motor "
+                              "enumerate owns the bus; deferred (no bus traffic)" % (a, action, power_on))
             return
         # Connect did not own it (e.g. box answered after the probe gave up): run the ONE full
         # stock sequence now. Guarded inside _run_preload_sequence against concurrent re-entry.
@@ -3100,6 +3187,48 @@ class MultiColorMeterialBoxWrapper:
     # get_buffer_state empty after a feed. On the wire a RETRY = re-issue 0x0f motor-engage +
     # 0x11 RETRUDE feed, then re-poll 0x0a/0x0c. All tolerant of a silent CFS (no crash).
 
+    def _masked_presence(self, material, remain, slot_mask):
+        """Filament presence over ONLY the slots selected in slot_mask, honoring the wire
+        encodings (2026-07-03, BOX-G2 fix): the 0x03 remain reply is positional with 0xff
+        NOT-IN-MASK sentinels (an empty selected slot reads 0x00, a not-selected slot 0xff),
+        and the 0x02 material reply is the per-slot ASCII map whose NOT-selected tokens must be
+        ignored. The old any(b != 0) test read the 0xff sentinels as filament, so an EMPTY slot
+        always looked present. Returns True (filament in a selected slot), False (selected
+        slot(s) read empty), or None (no signal for any selected slot: silent CFS stays unknown)."""
+        sig = False
+        present = False
+        if remain is not None:         # parity with _ingest_slot_reads ([] carries no signal either way)
+            sel = [i for i in range(4) if slot_mask & (1 << i)]
+            rb = {}
+            if len(remain) >= 4:
+                for i in sel:
+                    rb[i] = remain[i]
+            else:
+                for j, i in enumerate(sel):
+                    if j < len(remain):
+                        rb[i] = remain[j]
+            for b in rb.values():
+                if b != 0xFF:
+                    sig = True
+                    if b != 0x00:
+                        present = True
+        if not present and material:
+            toks = {}
+            for tok in material.split(';'):
+                if ':' in tok:
+                    name, val = tok.split(':', 1)
+                    name = name.strip().upper()
+                    if name in ('A', 'B', 'C', 'D'):
+                        toks[ord(name) - ord('A')] = val.strip()
+            for i in range(4):
+                if slot_mask & (1 << i) and i in toks:
+                    sig = True
+                    if toks[i].lower() not in ('none', ''):
+                        present = True
+        if not sig:
+            return None
+        return present
+
     def _is_jammed(self, addr, channel):
         """True if the slot looks jammed: filament PRESENT in the slot, state word still FEEDING
         (0x1a1f, not LOADED 0x1a20), AND the buffer node reads empty. None reads -> 'unknown' ->
@@ -3107,15 +3236,18 @@ class MultiColorMeterialBoxWrapper:
         FIX 2026-06-22 (hw-confirmed): an EMPTY/idle slot is ALWAYS feeding(not-loaded)+buffer-empty,
         which is NOT a jam -- it has no filament to feed. Without a presence gate, cmd_BOX_CHECK_
         MATERIAL_REFILL false-positived on an empty slot and _retry_feed spuriously RETRUDEd it
-        (observed: a slot-1 insert triggered a 3-pull retract of EMPTY slot 2). Require PRESENCE."""
+        (observed: a slot-1 insert triggered a 3-pull retract of EMPTY slot 2). Require PRESENCE.
+        FIX 2026-07-03 (BOX-G2): the presence test itself was sentinel-blind -- any(b != 0) over a
+        single-slot 0x03 reply counted the 0xff not-in-mask sentinels as filament, so an EMPTY slot
+        still always passed the gate and the spurious-retrude path was live again on any runout
+        event. Presence now goes through _masked_presence (mask-aware, 0xff-aware, both reads)."""
         st = self.action.get_box_state(addr)
         buf = self.action.get_buffer_state(self.action.buffer_node_addr(channel))
         feeding = bool(st and st.get("feeding"))
         empty = bool(buf and buf.get("empty"))
         remain = self.action.read_remain(addr, channel)
         material = self.action.read_material(addr, channel)
-        present = ((remain is not None and any(b != 0 for b in remain)) or
-                   (material is not None and ":none;" not in material and material.strip() != ""))
+        present = (self._masked_presence(material, remain, channel) is True)
         return feeding and empty and present
 
     def cmd_BOX_ERROR_CLEAR(self, gcmd):
@@ -3223,11 +3355,9 @@ class MultiColorMeterialBoxWrapper:
             remain = self.action.read_remain(a, ch)
             material = self.action.read_material(a, ch)
             buf = self.action.get_buffer_state(self.action.buffer_node_addr(ch))
-            present = None
-            if remain is not None:
-                present = any(b != 0 for b in remain)
-            elif material is not None:
-                present = (":none;" not in material) and material.strip() != ""
+            # BOX-G2 fix (2026-07-03): mask-aware, 0xff-sentinel-aware presence (the old
+            # any(b != 0) counted not-in-mask 0xff sentinels as filament on an empty slot).
+            present = self._masked_presence(material, remain, ch)
             # Fold this targeted per-channel read into the slot cache so the panel reflects it too
             # (additive; self.slots is the get_status source). ch is the slot bitmask for THIS tool.
             self._ingest_slot_reads(material, remain, ch)
