@@ -139,6 +139,19 @@
 #           (first 200 verbatim, then every 50th) so a wire capture matches klippy.log 1:1;
 #           counters surfaced via get_status (Moonraker "serial_485 serial485" object).
 #
+# CHANGELOG (2026-07-03 NIGHT, collision-verdict build):
+#   RX-NOISE  Added _rx_noise_bytes: bytes the header hunt skips (garbage with no leading
+#           0xF7) plus the rare MAX_RXBUF trim. The LA proved the sweep loss is a PHYSICAL
+#           bus collision (two devices answering 0x81; replies mutilated on the wire), and
+#           most mutilated replies reach this reader as headerless byte salad -- invisible
+#           to the crc/len counters (427 wire bursts vs ~200 counted drops in boot-11).
+#           Counter-only (no per-byte log), exposed via get_status. Accounting model: total
+#           reader loss = noise-bytes + len-rejects + crc-drops (events; each event's
+#           discarded span belongs to the event, not to noise).
+#           NO parser recovery was added for merged/collided bytes ON PURPOSE: the bytes are
+#           destroyed at the physical layer (framing errors at the tap); there is nothing to
+#           recover host-side. See the capture folder's ANALYSIS_20260703_collision_verdict.md.
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
 # gitStoneLabs
 
@@ -278,10 +291,22 @@ class Serialhdl_485:
         self._rx_len_rejects = 0      # implausible len byte (buf[2] > MAX_FRAME_DATA or < 3)
         self._rx_drop_logged = 0      # how many discards have been logged (log-flood cap)
         self._rx_drop_last_log = 0.0  # wall-clock throttle for the steady-state log tail
+        # NOISE-BYTES counter (2026-07-03 NIGHT): bytes discarded OUTSIDE any recognized
+        # frame (pre-header garbage the find-0xF7 scan skips, plus the rare MAX_RXBUF trim).
+        # The collision-mutilated servo replies mostly arrive as byte salad with no leading
+        # 0xF7, so they were invisible to the crc/len counters -- the LA showed 427 garbled
+        # bursts in the boot-11 sweep while the host counted ~200 drops. ACCOUNTING MODEL
+        # (reviewer MED-2): total reader-side loss = rx_noise_bytes (headerless garbage)
+        # + rx_len_rejects + rx_crc_drops (0xF7-led fragments, counted as EVENTS whose
+        # discarded spans are attributed to the event, not to noise). Wire orphan BYTES
+        # therefore reconcile against noise-bytes plus the per-event spans, not against any
+        # single counter. Reader-thread-owned like the others.
+        self._rx_noise_bytes = 0      # bytes skipped hunting for the next 0xF7 (+ overflow trim)
 
     def rx_stats(self):
         return {'rx_crc_drops': self._rx_crc_drops,
-                'rx_len_rejects': self._rx_len_rejects}
+                'rx_len_rejects': self._rx_len_rejects,
+                'rx_noise_bytes': self._rx_noise_bytes}
 
     @staticmethod
     def _resync(buf):
@@ -601,9 +626,11 @@ class Serialhdl_485:
         while True:
             i = buf.find(PACK_HEAD)
             if i < 0:
+                self._rx_noise_bytes += len(buf)   # all garbage, no header candidate
                 del buf[:]
                 break
             if i:
+                self._rx_noise_bytes += i
                 del buf[:i]                  # drop noise before the header
             if len(buf) < 3:
                 break                        # need head, addr, len
@@ -659,6 +686,7 @@ class Serialhdl_485:
         # grow memory without bound; keep only a trailing window to re-sync on the next 0xF7.
         if len(buf) > MAX_RXBUF:
             logging.warning("serial_485: rxbuf overflow (%d), resyncing", len(buf))
+            self._rx_noise_bytes += len(buf) - 256   # MED-2: the trim is accounted too
             del buf[:-256]
 
     def _dispatch(self, frame, epoch, eventtime):
